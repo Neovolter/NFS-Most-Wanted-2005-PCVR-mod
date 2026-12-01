@@ -86,7 +86,8 @@ and the new rate applies from the next start. About the fix itself:
 - [dbalatoni13/nfsmw](https://github.com/dbalatoni13/nfsmw): the decompilation and its v1.3
   symbol map (`EngineRacer` by Brawltendo).
 - [Sh2dow/NFS.CameraMod](https://github.com/Sh2dow/NFS.CameraMod): camera addresses for v1.3.
-
+- https://github.com/cook1e0/mw2005-immersion-pack
+- https://github.com/spinesplitter/nfsmw05-mod
 ## License
 
 MIT, see [LICENSE](LICENSE). OpenXR headers in `vr/third_party` are Apache-2.0;
