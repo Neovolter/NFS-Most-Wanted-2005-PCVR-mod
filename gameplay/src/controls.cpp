@@ -52,7 +52,21 @@ constexpr int kRacer_Vehicle = 0x48;
 constexpr int kVehicle_GetTunings = 0xCC;            // vtable slot: const Physics::Tunings*
 
 constexpr uintptr_t kDoFetchInput = 0x6E8AC0;       // void SimSystem::DoFetchInput(IInputPlayer*)
+#ifdef NFSMW_GAMEPLAY_TEST
+extern uintptr_t kReceiveAction;
+#else
 constexpr uintptr_t kReceiveAction = 0x6440B0;      // bool ActionQueue::ReceiveAction(const ActionData&)
+#endif
+constexpr uintptr_t kCallAutoBrake = 0x6A8D92;      // InputPlayer::FetchInput, after DoAutoReverse
+constexpr uintptr_t kAutoBrake = 0x69CD70;          // void __thiscall(float gas, float brake), ret 8
+bool s_modFetch = false;
+
+void __fastcall Hook_AutoBrake(void* ip, void*, float gas, float brake) {
+    // Only omit the stock idle/low-speed brake during our input fetch. The original pedal
+    // processing has already run; do not write brake values or touch engine braking.
+    if (!s_modFetch)
+        ((void(__thiscall*)(void*, float, float))kAutoBrake)(ip, gas, brake);
+}
 constexpr int kIP_Queue = 0x10;                     // IInputPlayer: ActionQueue
 constexpr int kAQ_Port = 0x268;                     // ActionQueue: device index (-1 = none)
 
@@ -83,6 +97,10 @@ struct {
     void* player = nullptr;         // IInputPlayer we last fed
     Analog analog[7] = {{A_STEERLEFT}, {A_STEERRIGHT}, {A_GAS}, {A_BRAKE}, {A_HANDBRAKE}, {A_NOS}, {A_LOOKBACK}};
     uint32_t prevDown = 0;
+    uint32_t configVersion = 0;
+    float stockPedalDeadzone = -1.0f;
+    float rejectedPedalDeadzone = -1.0f;
+    bool pedalDeadzoneRemoved = false;
     bool logged = false;
 } s;
 
@@ -133,27 +151,60 @@ void Send(void* queue, int port, int id, float value) {
 // first and last 5% of a pedal's travel, so a light brake did nothing and 95% was already full.
 // With pedals bound here it is set to 0, and this mod's own [Controls] PedalDeadzone applies. The
 // game may set its own value at run time, so any small value is accepted (and logged).
+#ifdef NFSMW_GAMEPLAY_TEST
+extern uintptr_t kPedalDeadzone;
+#else
 constexpr uintptr_t kPedalDeadzone = 0x8F876C;
+#endif
+
+void UpdatePedalDeadzone(bool active) {
+    float& deadzone = *(float*)kPedalDeadzone;
+    if (!active) {
+        if (s.pedalDeadzoneRemoved) {
+            deadzone = s.stockPedalDeadzone;
+            s.pedalDeadzoneRemoved = false;
+            s.stockPedalDeadzone = -1.0f;
+            Log("controls: the game's pedal deadzone (%.3f) restored", deadzone);
+        }
+        s.rejectedPedalDeadzone = -1.0f;
+        return;
+    }
+    if (s.pedalDeadzoneRemoved) {
+        if (deadzone != 0.0f) deadzone = 0.0f;
+        return;
+    }
+    float was = deadzone;
+    if (was > 0.0f && was <= 0.3f) {
+        s.stockPedalDeadzone = was;
+        s.pedalDeadzoneRemoved = true;
+        deadzone = 0.0f;   // .data: writable
+        Log("controls: the game's pedal deadzone (%.3f) removed: the whole pedal travel counts", was);
+    } else if (was != s.rejectedPedalDeadzone) {
+        s.rejectedPedalDeadzone = was;
+        Log("controls: the game's pedal deadzone reads %.3f, left as it is", was);
+    }
+}
 
 void Inject(void* ip) {
     InputSnapshot in = Input_Get();
-    static bool deadzoneDone;
-    if (!deadzoneDone && (in.pedalBound[0] || in.pedalBound[1])) {
-        deadzoneDone = true;
-        float was = *(float*)kPedalDeadzone;
-        if (was > 0.0f && was <= 0.3f) {
-            *(float*)kPedalDeadzone = 0.0f;   // .data: writable
-            Log("controls: the game's pedal deadzone (%.3f) removed: the whole pedal travel counts", was);
-        } else {
-            Log("controls: the game's pedal deadzone reads %.3f, left as it is", was);
-        }
-    }
     uint8_t* queue = (uint8_t*)ip + kIP_Queue;
     int port = *(int*)(queue + kAQ_Port);
     if (port < 0) return;
+    UpdatePedalDeadzone(in.pedalBound[0] || in.pedalBound[1]);
     double now = Now();
     bool fresh = ip != s.player;
     s.player = ip;
+    uint32_t version = Input_ConfigVersion();
+    if (version != s.configVersion) {
+        for (Analog& a : s.analog) {
+            if (a.bound) Send(queue, port, a.id, 0.0f);
+            a.bound = false;
+            a.sent = 0.0f;
+            a.time = 0;
+        }
+        s.prevDown = 0;
+        s.configVersion = version;
+    }
 
     float steer = in.steerBound ? in.steer : 0.0f;
     int type = in.steerBound ? (g_cfg.steerSpeedSensitivity > 0.0f ? 1 : 2) : -1;
@@ -176,7 +227,7 @@ void Inject(void* ip) {
         Analog& a = s.analog[i];
         if (!want[i].bound) {
             // Unbound: let go once, then leave the action to the game's own controls.
-            if (a.bound && a.sent != 0.0f) Send(queue, port, a.id, 0.0f);
+            if (a.bound) Send(queue, port, a.id, 0.0f);
             a.bound = false;
             a.sent = 0.0f;
             continue;
@@ -208,10 +259,11 @@ void Inject(void* ip) {
 // steering type is the game's; what this mod last held down (a pedal, the wheel) is let go once.
 // The game's controller input is switched on for it too (ui.cpp hands GameController to the FFB mod).
 void ReleaseAll(void* ip) {
+    UpdatePedalDeadzone(false);
     uint8_t* queue = (uint8_t*)ip + kIP_Queue;
     int port = *(int*)(queue + kAQ_Port);
     for (Analog& a : s.analog) {
-        if (a.bound && a.sent != 0.0f && port >= 0) Send(queue, port, a.id, 0.0f);
+        if (a.bound && port >= 0) Send(queue, port, a.id, 0.0f);
         a.bound = false;
         a.sent = 0.0f;
     }
@@ -233,7 +285,10 @@ void __cdecl Hook_DoFetchInput(void* ip) {
         return;
     }
     Inject(ip);
+    bool previous = s_modFetch;
+    s_modFetch = true;
     ((void(__thiscall*)(void*))(*(void***)ip)[4])(ip);   // IInputPlayer::FetchInput
+    s_modFetch = previous;
 }
 
 }  // namespace
@@ -244,6 +299,12 @@ void Controls_Install() {
         return;
     }
     WriteRel(kDoFetchInput, 0xE9, (void*)&Hook_DoFetchInput);
+    if (Expect(kCallAutoBrake, {0xE8, 0xD9, 0x3F, 0xFF, 0xFF})) {
+        WriteRel(kCallAutoBrake, 0xE8, (void*)&Hook_AutoBrake);
+        Log("controls: stock automatic brake bypassed for mod input (classic input unchanged)");
+    } else {
+        Log("controls: unexpected automatic brake call, left unchanged");
+    }
     if (Expect(kSteerTypePush, {0x53, 0x55, 0x8B, 0xCE, 0xE8}) &&
         kCallMaxSteering + 5 + *(const int32_t*)(kCallMaxSteering + 1) == kCalculateMaxSteering)
     {

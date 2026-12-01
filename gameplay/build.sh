@@ -3,7 +3,11 @@
 set -e
 cd "$(dirname "$0")"
 export PATH=/c/msys64/mingw32/bin:$PATH
-mkdir -p build
+mkdir -p build build/mingw
+MINGW32=$(g++ -print-file-name=libmingw32.a)
+(cd build/mingw && ar x "$MINGW32" lib32_libmingw32_a-CRT_fp10.o)
+# GCC 16 needs the CRT floating-point object explicitly with the static MinGW runtime.
+CRT_FP=build/mingw/lib32_libmingw32_a-CRT_fp10.o
 FLAGS="-std=c++17 -O2 -Wall -Wno-unused-function -m32 -march=i686 -static -static-libgcc -static-libstdc++"
 # Dear ImGui (third_party/imgui, unmodified): compiled once into build/imgui
 IMGUI="-Ithird_party/imgui -DIMGUI_USE_BGRA_PACKED_COLOR -DIMGUI_DISABLE_WIN32_DEFAULT_CLIPBOARD_FUNCTIONS -DIMGUI_DISABLE_WIN32_DEFAULT_IME_FUNCTIONS -DIMGUI_DISABLE_DEMO_WINDOWS -DIMGUI_DISABLE_DEBUG_TOOLS"
@@ -17,7 +21,7 @@ VERSION=$(git -c core.autocrlf=true describe --tags --always --dirty 2>/dev/null
 g++ $FLAGS $IMGUI -DMOD_VERSION=\"$VERSION\" -shared -o build/dsound.dll \
     src/dllmain.cpp src/common.cpp src/devices.cpp src/input.cpp src/game.cpp src/hud.cpp src/physics.cpp src/cars.cpp src/vfx.cpp src/traffic.cpp src/ui.cpp src/draw2d.cpp src/telemetry.cpp src/controls.cpp src/flow.cpp src/inisave.cpp src/iconpack.cpp \
     build/imgui/imgui.o build/imgui/imgui_draw.o build/imgui/imgui_tables.o build/imgui/imgui_widgets.o \
-    src/dsound.def -ldxguid -lwinmm -lgdi32 -lpsapi -Wl,--enable-stdcall-fixup -Wl,--kill-at -s
+    "$CRT_FP" src/dsound.def -ldxguid -lwinmm -lgdi32 -lpsapi -Wl,--enable-stdcall-fixup -Wl,--kill-at -s
 echo "built build/dsound.dll"
 if [ "$1" = "install" ]; then
     GAME="${NFSMW_DIR:-/c/Games/NFSMW}"

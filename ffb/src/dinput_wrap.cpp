@@ -37,7 +37,7 @@ struct StubEffect : public IDirectInputEffect {
     }
     STDMETHOD(Initialize)(HINSTANCE, DWORD, REFGUID) override { return DI_OK; }
     STDMETHOD(GetEffectGuid)(LPGUID g) override { *g = guid; return DI_OK; }
-    STDMETHOD(GetParameters)(LPDIEFFECT, DWORD) override { return DI_OK; }
+    STDMETHOD(GetParameters)(LPDIEFFECT, DWORD) override { return DIERR_UNSUPPORTED; }
     STDMETHOD(SetParameters)(LPCDIEFFECT, DWORD) override { return DI_OK; }
     STDMETHOD(Start)(DWORD, DWORD) override { return DI_OK; }
     STDMETHOD(Stop)() override { return DI_OK; }

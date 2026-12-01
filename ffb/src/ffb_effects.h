@@ -73,9 +73,10 @@ public:
     // `drive` 0 (menus) .. 1 (driving), as for the model.
     EffectParts Step(const Telemetry& t, float drive, double now, float dt, const EffectParams& p);
 private:
-    double enginePhase_ = 0, roughPhase_[2] = {0, 0}, scrubPhase_ = 0, kerbPhase_ = 0, surfacePhase_ = 0;
+    double enginePhase_ = 0, roughPhase_[2] = {0, 0}, scrubPhase_ = 0, surfacePhase_ = 0;
     uint32_t lastSeq_ = 0;          // the telemetry sample the kerbs last read (one per physics step)
-    float kerbKick_ = 0, kerbShake_ = 0;
+    bool kerbArmed_[2] = {true, true};
+    uint32_t lastKerbSeq_ = 0;
     uint32_t lastHitSeq_ = 0, lastBreakSeq_ = 0, lastCarHitSeq_ = 0;
     bool haveHitSeq_ = false;
     float offroadLevel_ = 0, bump_ = 0, bumpWait_ = 0;
@@ -83,7 +84,7 @@ private:
     float airTime_ = 0, landDir_ = 1;
     uint32_t lastDamageSeq_ = 0;
     bool crashDamaged_ = false;     // the running crash jolt is for an impact that damaged the car
-    Jolt crash_, break_, land_, carHit_;
+    Jolt crash_, break_, land_, carHit_, kerb_;
 };
 
 }  // namespace ffb

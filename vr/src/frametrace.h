@@ -12,8 +12,10 @@ bool Trace_On();
 void Trace_EyeBegin(int eye);                       // around the eye's scene render (GPU timestamps)
 void Trace_EyeEnd(int eye, double cpuSeconds, unsigned draws);
 void Trace_BeforeGpuWait();                          // the frame's last GPU command
-void Trace_AfterGpuWait();                           // the GPU is idle: this frame's timestamps are ready
+void Trace_AfterGpuWait(bool gpuReady);              // false: discard the unusable GPU query window
 void Trace_HudProbe();                               // the HUD probe copied the HUD this frame
+// Before a device Reset/release: discard the active trace and release every device-owned query.
+void Trace_Reset();
 // The end of the frame (after Present): phase times in seconds (ProfSlot order, PROF_COUNT of them),
 // the frame's length and the part outside the phases.
 void Trace_Frame(const double* phases, int count, double frame, double game);

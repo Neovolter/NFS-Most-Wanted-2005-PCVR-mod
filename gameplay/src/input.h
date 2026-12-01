@@ -53,3 +53,5 @@ void Input_SetBinding(std::string& field, const std::string& value);
 
 void Input_Start();             // safe to call repeatedly; starts the thread once
 InputSnapshot Input_Get();
+// Incremented after the input thread reparses bindings and calibration.
+uint32_t Input_ConfigVersion();

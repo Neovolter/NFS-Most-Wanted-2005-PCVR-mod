@@ -194,6 +194,18 @@ struct {
     HudStatus h;                    // last status shown
 } s;
 
+// Drop every pointer into a HUD package without touching it. Keeping failed clear lets the next
+// meter update run Setup again; texture lookups are independent of the package and stay cached.
+void ClearSavedState() {
+    s.meter = s.bar = s.list = s.pkg = nullptr;
+    s.pkgName.clear();
+    s.clone = s.iconList = s.spike = s.heatIcon = nullptr;
+    s.aid[0] = s.aid[1] = nullptr;
+    s.arrow = {};
+    s.icon.clear();
+    s.applied = s.failed = false;
+}
+
 // Mask rotation for a level 0..1. The game turns the mask from minAngle (empty) to 0 (full);
 // filling up turns it from the opposite side, from -180 (empty) to 0 (full) as well, so 100%
 // fills the whole arc up to the small arrow at its end (minAngle - 180 left the last 5 degrees
@@ -250,13 +262,9 @@ void PickHeatIcon() {
 }
 
 void Setup(uint8_t* meter) {
+    ClearSavedState();
     s.meter = meter;
     s.bar = Field<uint8_t*>(meter, kSB_Bar);
-    s.list = s.clone = s.iconList = s.spike = s.heatIcon = s.pkg = nullptr;
-    s.aid[0] = s.aid[1] = nullptr;
-    s.arrow = {};
-    s.icon.clear();
-    s.applied = s.failed = false;
     const char* pkgName = Field<const char*>(meter, kSB_Package);
     uint8_t* feng = *(uint8_t**)kFEngInstance;
     uint8_t* pkg = feng && pkgName ? ((FindPackage_t)kFindPackage)(feng, pkgName) : nullptr;
@@ -490,22 +498,55 @@ void UpdateAidIcons(float wave) {
     }
 }
 
-void Restore() {
+// The frontend can unload the HUD package while these pointers are saved. Establish package
+// identity before reading any saved object, then prove ownership by walking only the live package
+// (never a saved list). A replaced package, bar vtable, list or detached object fails closed.
+bool SavedHudAlive() {
+    uint8_t* feng = *(uint8_t**)kFEngInstance;
+    if (!s.meter || !s.pkg || s.pkgName.empty() || !feng ||
+        ((FindPackage_t)kFindPackage)(feng, s.pkgName.c_str()) != s.pkg || !s.bar)
+        return false;
+
+    uint8_t* objects = s.pkg + kPK_Objects;
+    if (FindList(objects, s.bar) != s.list) return false;
+    if (*(uintptr_t*)s.bar != kVtblMultiImage) return false;
+    for (const auto& i : s.icon)
+        if (!FindList(objects, i.img)) return false;
+    if (s.arrow.img && !FindList(objects, s.arrow.img)) return false;
+    if (!s.icon.empty() && FindList(objects, s.icon[0].img) != s.iconList) return false;
+    if (s.iconList && s.icon.empty()) return false;
+
+    // Overlays may legitimately leave a live package. Skip and forget only those, as before, so
+    // the remaining HUD still restores (and Apply can recreate a missing overlay later).
+    auto keepOwned = [&](uint8_t*& obj, uint8_t* list) {
+        if (obj && FindList(objects, obj) != list) obj = nullptr;
+    };
+    keepOwned(s.clone, s.list);
+    keepOwned(s.spike, s.iconList);
+    keepOwned(s.heatIcon, s.iconList);
+    keepOwned(s.aid[0], s.iconList);
+    keepOwned(s.aid[1], s.iconList);
+    return true;
+}
+
+void Restore(float gameLevel) {
     if (!s.applied) return;
+    if (!SavedHudAlive()) {
+        ClearSavedState();
+        return;
+    }
     for (auto& i : s.icon) {
         ((SetTextureHash_t)kSetTextureHash)(i.img, i.tex);
         SetColor(i.img, i.color);
     }
     if (s.arrow.img) SetColor(s.arrow.img, s.arrow.color);
-    if (s.bar) {
-        SetColor(s.bar, s.barColor);
-        SetRotation(s.bar, s.minAngle * (1.0f - Field<float>(s.meter, kSB_Iface + 8)));   // the game's level
-    }
-    if (s.clone && InList(s.list, s.clone)) SetColor(s.clone, WithAlpha(kHeatColor, 0.0f));
-    if (s.spike && InList(s.iconList, s.spike)) SetColor(s.spike, 0);
-    if (s.heatIcon && InList(s.iconList, s.heatIcon)) SetColor(s.heatIcon, 0);
+    SetColor(s.bar, s.barColor);
+    SetRotation(s.bar, s.minAngle * (1.0f - gameLevel));   // the live hook's game level
+    if (s.clone) SetColor(s.clone, WithAlpha(kHeatColor, 0.0f));
+    if (s.spike) SetColor(s.spike, 0);
+    if (s.heatIcon) SetColor(s.heatIcon, 0);
     for (uint8_t* a : s.aid)
-        if (a && InList(s.iconList, a)) SetColor(a, 0);
+        if (a) SetColor(a, 0);
     s.applied = false;
 }
 
@@ -561,7 +602,7 @@ void Update(uint8_t* meter, const HudStatus& h) {
 
 void __fastcall Hook_SetPursuitLevel(uint8_t* iface, void*, float level) {
     if (!g_cfg.hudMeter) {
-        Restore();
+        Restore(Field<float>(iface, kSB_Iface + 8));
         ((SetLevel_t)kSetPursuitLevel)(iface, level);
         return;
     }
@@ -594,18 +635,19 @@ bool Paused() {
 }
 
 void HideForPause() {
-    // Only while the meter's HUD package is still loaded (the frontend unloads it; its objects are
-    // gone then).
-    uint8_t* feng = *(uint8_t**)kFEngInstance;
-    bool alive = s.applied && s.pkg && feng && ((FindPackage_t)kFindPackage)(feng, s.pkgName.c_str()) == s.pkg &&
-                 s.bar && *(uintptr_t*)s.bar == kVtblMultiImage;
-    bool paused = Paused() && alive;
-    if (!paused) return;
-    if (s.bar) SetColor(s.bar, 0);
-    if (s.clone && InList(s.list, s.clone)) SetColor(s.clone, 0);
+    // Only while the meter's HUD package and all saved objects are still owned by it (the frontend
+    // unloads the package). This is the same conservative check used by Restore.
+    if (!s.applied) return;
+    if (!SavedHudAlive()) {
+        ClearSavedState();
+        return;
+    }
+    if (!Paused()) return;
+    SetColor(s.bar, 0);
+    if (s.clone) SetColor(s.clone, 0);
     for (auto& i : s.icon) SetColor(i.img, 0);
     for (uint8_t* c : {s.spike, s.heatIcon, s.aid[0], s.aid[1]})
-        if (c && InList(s.iconList, c)) SetColor(c, 0);
+        if (c) SetColor(c, 0);
 }
 
 // The game's Update turns the arc's mask when the level changes; ours is put back after it.

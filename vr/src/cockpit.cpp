@@ -19,11 +19,14 @@
 // rebuilt before the eyes render the same way CarRenderConn::OnRender builds it, so the eyes
 // stay fixed to the car model in the same frame.
 #include "cockpit.h"
+#include "cockpit_controls.h"
 #include "mirror_glass.h"
 #include "d3d9hook.h"
 #include <d3d9.h>
 #include <algorithm>
 #include <array>
+#include <climits>
+#include <deque>
 #include <map>
 #include <set>
 #include <utility>
@@ -34,6 +37,9 @@
 #include <vector>
 
 float g_steeringWheelAngle = 0.0f;
+float g_cockpitHandbrake = 0.0f;
+float g_cockpitShiftUp = 0.0f;
+float g_cockpitShiftDown = 0.0f;
 float g_seatInput[4] = {};
 
 namespace {
@@ -157,10 +163,10 @@ struct TriRef {
 // are not read.)
 struct EditSet {
     std::map<uint64_t, std::array<uint16_t, 3>> hide;   // with the original winding, to put it back
-    std::set<uint64_t> black, wheel, noWheel, show;
+    std::set<uint64_t> black, wheel, noWheel, show, handbrake, shifter;
     bool loaded = false;
 };
-const char* const kEditKeys[4] = {"Black", "Wheel", "NoWheel", "Show"};
+const char* const kEditKeys[6] = {"Black", "Wheel", "NoWheel", "Show", "Handbrake", "Shifter"};
 int s_editsGen = 0;                                 // counts edits, for caches built from them
 std::unordered_map<std::string, EditSet> s_edits;
 
@@ -216,10 +222,11 @@ EditSet& EditsFor(const std::string& solidName) {
         return ParseTris(buf.data());
     };
     for (auto& t : read("Hide")) e.hide[TriId(t[0], t[1], t[2])] = t;
-    std::set<uint64_t>* sets[4] = {&e.black, &e.wheel, &e.noWheel, &e.show};
-    for (int k = 0; k < 4; k++)
+    std::set<uint64_t>* sets[6] = {&e.black, &e.wheel, &e.noWheel, &e.show, &e.handbrake, &e.shifter};
+    for (int k = 0; k < 6; k++)
         for (auto& t : read(kEditKeys[k])) sets[k]->insert(TriId(t[0], t[1], t[2]));
-    size_t n = e.hide.size() + e.black.size() + e.wheel.size() + e.noWheel.size() + e.show.size();
+    size_t n = e.hide.size() + e.black.size() + e.wheel.size() + e.noWheel.size() + e.show.size() +
+               e.handbrake.size() + e.shifter.size();
     if (n) Log("editor: %s: %u edited triangles loaded", solidName.c_str(), (unsigned)n);
     return e;
 }
@@ -228,9 +235,9 @@ void SaveEdits(const std::string& solidName) {
     const EditSet& e = EditsFor(solidName);
     std::vector<std::array<uint16_t, 3>> hide;
     for (auto& h : e.hide) hide.push_back(h.second);
-    const std::set<uint64_t>* sets[4] = {&e.black, &e.wheel, &e.noWheel, &e.show};
+    const std::set<uint64_t>* sets[6] = {&e.black, &e.wheel, &e.noWheel, &e.show, &e.handbrake, &e.shifter};
     WritePrivateProfileStringA(solidName.c_str(), "Hide", hide.empty() ? nullptr : TrisText(hide).c_str(), EditsPath());
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 6; k++) {
         std::vector<std::array<uint16_t, 3>> v;
         for (uint64_t id : *sets[k]) v.push_back(IdTri(id));
         WritePrivateProfileStringA(solidName.c_str(), kEditKeys[k], v.empty() ? nullptr : TrisText(v).c_str(), EditsPath());
@@ -329,7 +336,8 @@ CarIniFile s_carInis[] = {{"Seat", "nfsmw_vr_seat.ini"},
                           {"DashLayout", "nfsmw_vr_dash.ini"},
                           {"MirrorOffset", "nfsmw_vr_mirror.ini"},
                           {"WheelPivot", "nfsmw_vr_wheel.ini"},
-                          {"WheelPosition", "nfsmw_vr_wheel.ini"}};
+                          {"WheelPosition", "nfsmw_vr_wheel.ini"},
+                          {"AnimatedDriver", "nfsmw_vr_driver.ini"}};
 
 // Sections still in nfsmw_vr.ini (where they were before) are moved to their files, once; a line
 // moved over replaces the file's (the file may be a release's defaults, the old line your own).
@@ -482,6 +490,8 @@ PerCar s_pivotCar = {"WheelPivot", "steering wheel turning centre", 2, {&g_cfg.w
 PerCar s_wheelPositionCar = {"WheelPosition", "steering wheel location", 2,
                             {&g_cfg.wheelPosition[0], &g_cfg.wheelPosition[1]},
                             {-0.5f, -0.5f}, {0.5f, 0.5f}, 2, false, true};
+PerCar s_animatedDriverCar = {"AnimatedDriver", "animated driver hand spread", 1,
+                            {&g_cfg.animatedDriverSpread}, {0.5f}, {1.5f}, 1, false, true};
 
 void SavePerCar(PerCar& p) {
     char buf[512];
@@ -552,7 +562,22 @@ void UpdatePerCar(PerCar& p, const std::string& car) {
     }
 }
 
+void UpdateAnimatedDriverCar(const std::string& car) {
+    // Explicit-save fitting: do not auto-save previews or carry an unsaved fit
+    // into another model. Reuse the validated per-car loader and file format.
+    if (car != s_animatedDriverCar.car) {
+        s_animatedDriverCar.dirty = false;
+        UpdatePerCar(s_animatedDriverCar, car);
+        g_cfg.animatedDriverSave = 0;
+    }
+    if (g_cfg.animatedDriverSave > 0.5f) {
+        if (!car.empty()) SavePerCar(s_animatedDriverCar);
+        g_cfg.animatedDriverSave = 0;
+    }
+}
+
 void UpdateHudCar(const std::string& car) {
+    UpdateAnimatedDriverCar(car);
     UpdatePerCar(s_hudCar, car);
     UpdatePerCar(s_dashCar, car);
     UpdatePerCar(s_dashLayoutCar, "Default");
@@ -1433,14 +1458,14 @@ bool PickedGlass(const SolidMesh& m, int side, bool camaro, MirrorGlass& g) {
 }
 
 // The part of the rear view (u from, to) a side mirror shows: [VR] SideMirrorWidth of its width
-// from that side (the left mirror the car's left), reversed so it reads as a mirror. The rear view
-// is rendered as a camera looking back sees it (the car's left on the right of the picture): the
-// HUD mirror flips it when drawing it (its quad's right edge takes u = 0). MirrorFlip undoes ours.
+// from that side. The rear-facing camera's right is the car's left, so the left
+// mirror needs the HIGH-u slice, reversed so it reads as a mirror when MirrorFlip=0.
+// MirrorFlip changes orientation within that slice, never swapping left/right slices.
 void SideMirrorRange(int side, float* u0, float* u1) {
     float w = g_cfg.sideMirrorWidth;
-    *u0 = side == 0 ? 0.0f : 1.0f - w;
+    *u0 = side == 0 ? 1.0f - w : 0.0f;
     *u1 = *u0 + w;
-    if (!g_cfg.mirrorFlip) *u0 = 1.0f - *u0, *u1 = 1.0f - *u1;
+    if (!g_cfg.mirrorFlip) std::swap(*u0, *u1);
 }
 
 // A car listed in [VR] GameMirrorsSkip (model names such as BMWM3GTRE46, any case): its side
@@ -1807,11 +1832,10 @@ void GlassVertices(const MirrorGlass& g, const M4& m, std::vector<float>& out, f
     }
 }
 
-// A side mirror: a fixed slice of the rear view (SideMirrorRange), its full height.
+// The side's crop is already baked into the shared part's vertex basis. Keep the shader corners
+// full-range so SideMirrorWidth is applied once and each side can own a different slice.
 void SideMirrorView(const SolidInfo& info, int side) {
-    float u0, u1;
-    SideMirrorRange(side, &u0, &u1);
-    const float uv[8] = {u0, 0.0f, u1, 0.0f, u0, 1.0f, u1, 1.0f};
+    const float uv[8] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
     for (int first : info.glassFirsts[side]) D3D_SetGlassCorners(info.glassIb[side], first, uv);
 }
 
@@ -2242,6 +2266,38 @@ void CentreWheelPivot() {
     Log("cockpit: steering wheel turning centre: no steering wheel for %s", car.c_str());
 }
 
+std::string SelectionText(const std::string& name, const std::vector<uint64_t>& ids) {
+    std::set<uint64_t> unique(ids.begin(), ids.end());
+    std::string text = "Solid: " + name + "\r\nTriangles (sorted vertex indices):\r\n";
+    for (uint64_t id : unique) {
+        char line[64];
+        sprintf(line, "%u.%u.%u\r\n", (unsigned)((id >> 32) & 0xffff),
+                (unsigned)((id >> 16) & 0xffff), (unsigned)(id & 0xffff));
+        text += line;
+    }
+    return text;
+}
+
+void CopySelection() {
+    auto it = s_solids.find(s_pick.solid);
+    if (!s_pick.solid || it == s_solids.end() || SolidName(it->second) != s_pick.name || s_brush.empty()) {
+        Log("editor: nothing picked to copy");
+        return;
+    }
+    std::string text = SelectionText(s_pick.name, s_brush);
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, text.size() + 1);
+    if (!data) { Log("editor: clipboard allocation failed"); return; }
+    void* p = GlobalLock(data);
+    if (!p) { GlobalFree(data); Log("editor: clipboard lock failed"); return; }
+    memcpy(p, text.c_str(), text.size() + 1);
+    GlobalUnlock(data);
+    if (!OpenClipboard(nullptr)) { GlobalFree(data); Log("editor: clipboard is unavailable"); return; }
+    bool copied = EmptyClipboard() && SetClipboardData(CF_TEXT, data);
+    CloseClipboard();
+    if (!copied) GlobalFree(data);
+    Log("editor: %s", copied ? "triangle IDs copied to clipboard" : "clipboard copy failed");
+}
+
 // The F4 page's command for the selection (see Config::editCommand).
 void RunEditCommand(int cmd) {
     if (cmd == 6) {
@@ -2285,6 +2341,8 @@ void RunEditCommand(int cmd) {
                 e.hide.erase(id);
                 break;
             case 3:
+                e.handbrake.erase(id);
+                e.shifter.erase(id);
                 e.wheel.insert(id);
                 e.noWheel.erase(id);
                 wheel = true;
@@ -2295,15 +2353,31 @@ void RunEditCommand(int cmd) {
                 wheel = true;
                 break;
             case 5:
+                e.handbrake.erase(id);
+                e.shifter.erase(id);
                 wheel |= e.wheel.erase(id) + e.noWheel.erase(id) > 0;
                 e.hide.erase(id);
                 e.black.erase(id);
                 if (info.driver) e.show.insert(id);   // drawn even inside the seated driver's hidden arms / head
                 break;
+            case 13:
+            case 14:
+                wheel |= e.wheel.erase(id) > 0;
+                e.noWheel.insert(id);  // keep wheel auto-detection from claiming a marked prop
+                e.handbrake.erase(id);
+                e.shifter.erase(id);
+                (cmd == 13 ? e.handbrake : e.shifter).insert(id);
+                break;
+            case 15:
+                e.handbrake.erase(id);
+                e.shifter.erase(id);
+                break;
         }
     }
     static const char* kWhat[] = {"", "hidden", "black", "on the steering wheel", "off the steering wheel", "restored"};
-    Log("editor: %s: %u triangles %s", s_pick.name.c_str(), (unsigned)s_brush.size(), kWhat[cmd]);
+    const char* what = cmd == 13 ? "marked as handbrake" : cmd == 14 ? "marked as shifter" :
+                       cmd == 15 ? "control marks cleared" : kWhat[cmd];
+    Log("editor: %s: %u triangles %s", s_pick.name.c_str(), (unsigned)s_brush.size(), what);
     s_editsGen++;
     SaveEdits(s_pick.name);
     ApplyEditsTo(s_pick.name, wheel);
@@ -2466,6 +2540,92 @@ void UpdateShownRuns(uint8_t* solid, SolidInfo& info, Driver* d, bool hideArms, 
         dropped ? " (some left out: too many separate pieces in one draw entry)" : "");
 }
 
+struct PickedControlGeom {
+    int generation = -1;
+    uint16_t* indices = nullptr;
+    uint32_t indexHash = 0;
+    V3 shifter{}, brake{}, pivot{};
+    bool shift = false, handbrake = false;
+};
+const PickedControlGeom& CachedControlGeom(uint8_t* solid, const SolidInfo& info) {
+    static std::unordered_map<uint8_t*, PickedControlGeom> cache;
+    PickedControlGeom& picked = cache[solid];
+    if (picked.generation != s_editsGen || picked.indices != info.indices || picked.indexHash != info.indexHash) {
+        picked = PickedControlGeom{};
+        picked.generation = s_editsGen;
+        picked.indices = info.indices;
+        picked.indexHash = info.indexHash;
+        const EditSet& edits = EditsFor(SolidName(info));
+        if (!edits.handbrake.empty() || !edits.shifter.empty()) {
+            SolidMesh mesh;
+            if (ReadMesh(solid, mesh)) {
+                float highestShift = -1e9f, highestBrake = -1e9f, lowest = 1e9f;
+                for (int i = 0; i + 2 < mesh.numIndices; i += 3) {
+                    uint64_t id = TriId(mesh.indices[i], mesh.indices[i + 1], mesh.indices[i + 2]);
+                    bool isShift = edits.shifter.count(id) != 0, isBrake = edits.handbrake.count(id) != 0;
+                    if (!isShift && !isBrake) continue;
+                    for (int j = 0; j < 3; j++) {
+                        if (mesh.indices[i + j] >= mesh.numVerts) continue;
+                        V3 p = mesh.at(mesh.indices[i + j]);
+                        if (isShift && p.z > highestShift) { highestShift = p.z; picked.shifter = p; picked.shift = true; }
+                        if (isBrake && p.z > highestBrake) { highestBrake = p.z; picked.brake = p; picked.handbrake = true; }
+                        if (isBrake && p.z < lowest) { lowest = p.z; picked.pivot = p; }
+                    }
+                }
+            }
+        }
+    }
+    return picked;
+}
+
+float DriverShiftAmount();
+float DriverShiftTravel();
+CustomDriver::Controls DriverControls(uint8_t* solid, SolidInfo& info, const float* matrix, const M4& world) {
+    CustomDriver::Controls out;
+    if (!info.wheel || !info.wheel->ok) return out;
+    const Wheel& w = *info.wheel;
+    // Exact same steering matrix as the visible wheel (including user pivot/location offsets).
+    float turned[16];
+    TurnedMatrix(w, 0, matrix, turned);
+    auto local = [&](V3 p, const float* m) -> CustomDriver::Point {
+        float rel[3];
+        for (int a=0; a<3; a++) rel[a]=p.x*m[a]+p.y*m[4+a]+p.z*m[8+a]+m[12+a]-world.m[3][a];
+        CustomDriver::Point result;
+        float* dst=&result.x;
+        for(int r=0;r<3;r++) {
+            float len2=0; dst[r]=0;
+            for(int a=0;a<3;a++) { dst[r]+=rel[a]*world.m[r][a]; len2+=world.m[r][a]*world.m[r][a]; }
+            dst[r]/=std::max(len2,1e-8f);
+        }
+        return result;
+    };
+    V3 centre={w.centre[0],w.centre[1],w.centre[2]};
+    out.centre=local(centre,turned);
+    out.axis=CustomDriver::Unit(local(centre+V3{w.axis[0],w.axis[1],w.axis[2]},turned)-out.centre);
+    out.radius=w.radius; out.degrees=g_steeringWheelAngle; out.wheel=true;
+    out.handSpread=g_cfg.animatedDriverSpread;
+    const PickedControlGeom& picked = CachedControlGeom(solid, info);
+    out.hasShifter=picked.shift; out.hasHandbrake=picked.handbrake;
+    out.shift=DriverShiftAmount(); out.brake=std::max(0.0f,std::min(1.0f,g_cockpitHandbrake));
+    if(picked.shift) out.shifter=local(picked.shifter+V3{DriverShiftTravel(),0,0},matrix);
+    if(picked.handbrake) {
+        V3 p=picked.brake-picked.pivot;
+        float a=CockpitHandbrakeAngle(g_cockpitHandbrake), c=cosf(a), s=sinf(a);
+        out.handbrake=local(picked.pivot+V3{c*p.x-s*p.z,p.y,s*p.x+c*p.z},matrix);
+    }
+    return out;
+}
+
+int DrawEntryIndex(uint8_t* entry, uint8_t* entries, size_t count) {
+    if (!entry || !entries) return -1;
+    uintptr_t at = (uintptr_t)entry, base = (uintptr_t)entries;
+    if (at < base) return -1;
+    uintptr_t offset = at - base;
+    if (offset % kEntrySize) return -1;
+    uintptr_t index = offset / kEntrySize;
+    return index < count ? (int)index : -1;
+}
+
 // Returns the entry to submit (the first of the seated driver's ranges), or null for none.
 uint8_t* __cdecl OnSubmit(uint8_t* model, const float* m, uint8_t* entry) {
     uint8_t* solid = model ? At<uint8_t*>(model, kModelSolid) : nullptr;
@@ -2478,6 +2638,12 @@ uint8_t* __cdecl OnSubmit(uint8_t* model, const float* m, uint8_t* entry) {
         D3D_AddDash(At<void*>(At<uint8_t*>(solid, kSolidPlat), kPlatIndexBuffer), origin, right, up, toEye);
     }
     if (player) NoteEditor(solid, *info, m);
+    if (player && m && info->wheel && info->wheel->ok && s_seatedConn && s_head.valid && g_cfg.showCustomDriverModel > 0.5f) {
+        M4 world = s_seatedBody;
+        for (int a = 0; a < 3; a++)
+            world.m[3][a] += s_head.body[0]*world.m[0][a] + s_head.body[1]*world.m[1][a] + s_head.body[2]*world.m[2][a];
+        D3D_AddCustomDriver(At<void*>(At<uint8_t*>(solid, kSolidPlat), kPlatIndexBuffer), &world.m[0][0], DriverControls(solid, *info, m, world));
+    }
     Driver* d = info ? info->driver : nullptr;
     if (!d || !d->ok || !m) return entry;
     const float* h = d->head;
@@ -2513,8 +2679,8 @@ uint8_t* __cdecl OnSubmit(uint8_t* model, const float* m, uint8_t* entry) {
     void* cam = At<void*>((void*)kPlayerView, kViewCamera);
     if (!cam || Dist(world, &At<float>(cam, kCamPosition)) > kHeadNear) return entry;
     uint8_t* entries = At<uint8_t*>(At<uint8_t*>(solid, kSolidPlat), kPlatEntries);
-    int i = (int)(entry - entries) / kEntrySize;
-    if (entry < entries || i >= (int)d->body.size()) return entry;
+    int i = DrawEntryIndex(entry, entries, d->body.size());
+    if (i < 0) return entry;
     // The seated driver: body, then the arms unless hidden, then the head unless hidden, then the
     // hidden parts' triangles shown by hand. Copied from the live entry each time, so its vertex
     // buffer and data are the current ones.
@@ -2552,7 +2718,9 @@ bool DrawingPlayerCar() {
 // matrices live in a ring of slots that outlasts a frame.
 typedef void(__cdecl* SubmitEntry_t)(uint8_t* entry, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5,
                                      const float* matrix, uint32_t a7, uint32_t a8, uint32_t a9);
-uint8_t* s_submitModel;
+extern "C" {
+uint8_t* s_submitModel = nullptr;
+}
 // The matrices the player car's entries were queued with in this eye (the depth split, game.cpp:
 // the queue is drawn later through sub_6C8000 with the same matrix pointers).
 const void* s_carMatrices[64];
@@ -2567,10 +2735,81 @@ void MarkPlayerCarMatrix(const float* matrix) {
 float s_turned[256][16];
 unsigned s_turnedNext;
 
+struct ControlDraw {
+    uint8_t entry[kEntrySize];
+    float matrix[16];
+};
+// Queue pointers must survive until both eyes have consumed the game's draw queue.
+std::deque<ControlDraw> s_controlDraws;
+CockpitControlMotion s_controlMotion;
+double ControlTime() { return GetTickCount64() * 0.001; }
+float DriverShiftTravel() { return s_controlMotion.Shift(ControlTime()); }
+float DriverShiftAmount() {
+    double t=(ControlTime()-s_controlMotion.shiftAt)/0.55;
+    if(s_controlMotion.shiftAt<0 || t<=0 || t>=1) return 0;
+    float s=sinf(float(t)*3.14159265f);
+    return s*s;
+}
+
+bool SubmitControls(uint8_t* entry, uint8_t* solid, const float* matrix,
+                    uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5,
+                    uint32_t a7, uint32_t a8, uint32_t a9) {
+    if (!solid || !matrix || !DrawingPlayerCar()) return false;
+    auto found = s_solids.find(solid);
+    if (found == s_solids.end()) return false;
+    const EditSet& edits = EditsFor(SolidName(found->second));
+    if (edits.handbrake.empty() && edits.shifter.empty()) return false;
+    SolidMesh mesh;
+    if (!ReadMesh(solid, mesh)) return false;
+    int first = At<int>(entry, kEntryFirstIndex), count = At<int>(entry, kEntryTris);
+    if (first < 0 || count <= 0 || first > mesh.numIndices || count > (mesh.numIndices - first) / 3) return false;
+    auto kind = [&](int index) {
+        uint64_t id = TriId(mesh.indices[index], mesh.indices[index + 1], mesh.indices[index + 2]);
+        return edits.handbrake.count(id) ? 1 : edits.shifter.count(id) ? 2 : 0;
+    };
+    bool marked = false;
+    for (int t = 0; t < count; t++) marked |= kind(first + t * 3) != 0;
+    if (!marked) return false;
+    // Reuse cached lowest rearward point (lever hinge) instead of rescanning the full mesh per draw entry.
+    const V3 pivot = CachedControlGeom(solid, found->second).pivot;
+    float angle = CockpitHandbrakeAngle(g_cockpitHandbrake);
+    float c = cosf(angle), s = sinf(angle), shift = s_controlMotion.Shift(ControlTime());
+    for (int begin = 0; begin < count;) {
+        int part = kind(first + begin * 3), end = begin + 1;
+        while (end < count && kind(first + end * 3) == part) end++;
+        s_controlDraws.emplace_back();
+        ControlDraw& draw = s_controlDraws.back();
+        memcpy(draw.entry, entry, kEntrySize);
+        memcpy(draw.matrix, matrix, sizeof(draw.matrix));
+        At<int>(draw.entry, kEntryFirstIndex) = first + begin * 3;
+        At<int>(draw.entry, kEntryTris) = end - begin;
+        At<int>(draw.entry, kEntryNumIndices) = (end - begin) * 3;
+        for (int col = 0; col < 3; col++) {
+            if (part == 1) {
+                // Rotate about local Y; positive X (the lever grip) rises toward the roof.
+                draw.matrix[col] = c * matrix[col] + s * matrix[8 + col];
+                draw.matrix[8 + col] = -s * matrix[col] + c * matrix[8 + col];
+                draw.matrix[12 + col] += pivot.x * matrix[col] + pivot.z * matrix[8 + col] -
+                    pivot.x * draw.matrix[col] - pivot.z * draw.matrix[8 + col];
+            } else if (part == 2) draw.matrix[12 + col] += shift * matrix[col];
+        }
+        MarkPlayerCarMatrix(draw.matrix);
+        ((SubmitEntry_t)kSubmitEntry)(draw.entry, a2, a3, a4, a5, draw.matrix, a7, a8, a9);
+        begin = end;
+    }
+    return true;
+}
+
+extern "C"
+#ifndef _MSC_VER
+__attribute__((used))
+#endif
 void __cdecl SubmitEntry(uint8_t* entry, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, const float* matrix,
                          uint32_t a7, uint32_t a8, uint32_t a9) {
     auto submit = [](uint8_t* entry, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, const float* matrix,
                      uint32_t a7, uint32_t a8, uint32_t a9) {
+        uint8_t* solid = s_submitModel ? At<uint8_t*>(s_submitModel, kModelSolid) : nullptr;
+        if (SubmitControls(entry, solid, matrix, a2, a3, a4, a5, a7, a8, a9)) return;
         MarkPlayerCarMatrix(matrix);
         ((SubmitEntry_t)kSubmitEntry)(entry, a2, a3, a4, a5, matrix, a7, a8, a9);
     };
@@ -2590,8 +2829,8 @@ void __cdecl SubmitEntry(uint8_t* entry, uint32_t a2, uint32_t a3, uint32_t a4, 
     bool wheelMoved = g_cfg.wheelPosition[0] != 0 || g_cfg.wheelPosition[1] != 0;
     if (w && w->ok && matrix && (fabsf(angle) > 0.05f || wheelOverHud || wheelMoved) && DrawingPlayerCar()) {
         uint8_t* entries = At<uint8_t*>(At<uint8_t*>(solid, kSolidPlat), kPlatEntries);
-        int i = (int)(entry - entries) / kEntrySize;
-        if (entry >= entries && i < (int)w->turned.size() && w->turned[i] > 0) {
+        int i = DrawEntryIndex(entry, entries, w->turned.size());
+        if (i >= 0 && w->turned[i] > 0) {
             // Copied from the live entry each time, like the seated driver's ranges.
             uint8_t* rest = &w->parts[(i * 2) * kEntrySize];
             uint8_t* wheel = &w->parts[(i * 2 + 1) * kEntrySize];
@@ -2614,23 +2853,26 @@ void __cdecl SubmitEntry(uint8_t* entry, uint32_t a2, uint32_t a3, uint32_t a4, 
     GlassSplit* split = it != s_solids.end() ? it->second.split : nullptr;
     if (split) {
         uint8_t* entries = At<uint8_t*>(At<uint8_t*>(solid, kSolidPlat), kPlatEntries);
-        int i = (int)(entry - entries) / kEntrySize;
-        for (size_t k = 0; k < split->entries.size(); k++) {
-            const GlassSplit::Entry& se = split->entries[k];
-            if (se.index != i) continue;
-            int first = At<int>(entry, kEntryFirstIndex), offset = 0;
-            for (int part = 0; part < 3; part++) {
-                int count = se.count[part];
-                if (!count) continue;
-                uint8_t* pe = &split->parts[(k * 3 + part) * kEntrySize];
-                memcpy(pe, entry, kEntrySize);
-                At<int>(pe, kEntryFirstIndex) = first + offset * 3;
-                At<int>(pe, kEntryTris) = count;
-                At<int>(pe, kEntryNumIndices) = count * 3;
-                submit(pe, a2, a3, a4, a5, matrix, a7, a8, a9);
-                offset += count;
+        int entryCount = At<int>(At<uint8_t*>(solid, kSolidPlat), kPlatNumEntries);
+        int i = DrawEntryIndex(entry, entries, entryCount > 0 ? (size_t)entryCount : 0);
+        if (i >= 0) {
+            for (size_t k = 0; k < split->entries.size(); k++) {
+                const GlassSplit::Entry& se = split->entries[k];
+                if (se.index != i) continue;
+                int first = At<int>(entry, kEntryFirstIndex), offset = 0;
+                for (int part = 0; part < 3; part++) {
+                    int count = se.count[part];
+                    if (!count) continue;
+                    uint8_t* pe = &split->parts[(k * 3 + part) * kEntrySize];
+                    memcpy(pe, entry, kEntrySize);
+                    At<int>(pe, kEntryFirstIndex) = first + offset * 3;
+                    At<int>(pe, kEntryTris) = count;
+                    At<int>(pe, kEntryNumIndices) = count * 3;
+                    submit(pe, a2, a3, a4, a5, matrix, a7, a8, a9);
+                    offset += count;
+                }
+                return;
             }
-            return;
         }
     }
     submit(e, a2, a3, a4, a5, matrix, a7, a8, a9);
@@ -2638,6 +2880,7 @@ void __cdecl SubmitEntry(uint8_t* entry, uint32_t a2, uint32_t a3, uint32_t a4, 
 
 // Replaces eViewPlatInterface::Render's call of sub_6E0AB0, keeping its arguments: the model
 // (Render's first argument) is passed on the side.
+#ifdef _MSC_VER
 __declspec(naked) void hkSubmitEntry() {
     __asm {
         mov eax, dword ptr [ebp + 8]
@@ -2645,6 +2888,15 @@ __declspec(naked) void hkSubmitEntry() {
         jmp SubmitEntry
     }
 }
+#else
+__attribute__((naked)) void hkSubmitEntry() {
+    __asm__ __volatile__(
+        "movl 8(%ebp), %eax\n\t"
+        "movl %eax, _s_submitModel\n\t"
+        "jmp _SubmitEntry\n\t"
+    );
+}
+#endif
 
 bool PatchCall(uintptr_t site, uintptr_t target, void* hook) {
     uint8_t* p = (uint8_t*)site;
@@ -2674,13 +2926,13 @@ bool Held(int vk) { return vk > 0 && vk < 256 && (GetAsyncKeyState(vk) & 0x8000)
 // before the config is read. Called once from DllMain before LoadConfig (the F4 menu writes the
 // current car's values to [VR]) and before any car is seen or any layout auto-places.
 void Cockpit_PerCarDefaults() {
-    for (PerCar* p : {&s_hudCar, &s_dashCar, &s_dashLayoutCar, &s_mirrorCar, &s_pivotCar, &s_wheelPositionCar})
+    for (PerCar* p : {&s_hudCar, &s_dashCar, &s_dashLayoutCar, &s_mirrorCar, &s_pivotCar, &s_wheelPositionCar, &s_animatedDriverCar})
         for (int i = 0; i < p->n; i++) p->base[i] = *p->v[i];
     Log("cockpit: per-car defaults captured");
 }
 
 float* Cockpit_PerCarDefault(const float* setting) {
-    for (PerCar* p : {&s_hudCar, &s_dashCar, &s_dashLayoutCar, &s_mirrorCar, &s_pivotCar, &s_wheelPositionCar}) {
+    for (PerCar* p : {&s_hudCar, &s_dashCar, &s_dashLayoutCar, &s_mirrorCar, &s_pivotCar, &s_wheelPositionCar, &s_animatedDriverCar}) {
         if (p->car.empty()) continue;
         for (int i = 0; i < p->n; i++)
             if (p->v[i] == setting) return &p->def[i];
@@ -2765,12 +3017,15 @@ void Cockpit_EndFrame() {
     s_frameDone.clear();
     s_eyeIndex = -1;
     s_hashSerial++;
+    s_controlDraws.clear();
+    s_controlMotion.Update(ControlTime(), g_cockpitShiftUp, g_cockpitShiftDown, s_head.valid);
     int cmd = (int)lrintf(g_cfg.editCommand);
     if (cmd) {
         g_cfg.editCommand = 0;
-        if (cmd >= 1 && cmd <= 6) RunEditCommand(cmd);
+        if ((cmd >= 1 && cmd <= 6) || (cmd >= 13 && cmd <= 15)) RunEditCommand(cmd);
         if (cmd == 10) CentreWheelPivot();                             // F4 > Menu and testing
         if (cmd == 11) g_cfg.wheelPivot[0] = g_cfg.wheelPivot[1] = 0;
+        if (cmd == 12) CopySelection();
         if (cmd == 9) {   // picking cancelled: no selection
             s_pick = Pick();
             s_brush.clear();

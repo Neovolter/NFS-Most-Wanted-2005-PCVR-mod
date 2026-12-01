@@ -9,10 +9,10 @@
 namespace {
 void WriteReport(HANDLE game, const CrashShared* shared) {
     char report[MAX_PATH];
-    strcpy_s(report, shared->dumpPath);
+    snprintf(report, sizeof(report), "%s", shared->dumpPath);
     char* extension = strrchr(report, '.');
     if (!extension) return;
-    strcpy_s(extension, sizeof(report) - (extension - report), ".txt");
+    snprintf(extension, sizeof(report) - (extension - report), ".txt");
     FILE* out = fopen(report, "w");
     if (!out) return;
     fprintf(out, "NFSMW crash diagnostics\nDump: %s\nDump written: %s (error 0x%08lx)\n",

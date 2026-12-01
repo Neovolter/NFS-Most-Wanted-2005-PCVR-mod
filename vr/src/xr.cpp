@@ -5,8 +5,10 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
+#include <cmath>
 #include <stdio.h>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define XR_USE_PLATFORM_WIN32
@@ -535,12 +537,29 @@ void PollEvents() {
     }
 }
 
+static bool ValidPose(const XrPosef& p) {
+    if (!std::isfinite(p.position.x) || !std::isfinite(p.position.y) || !std::isfinite(p.position.z) ||
+        !std::isfinite(p.orientation.x) || !std::isfinite(p.orientation.y) ||
+        !std::isfinite(p.orientation.z) || !std::isfinite(p.orientation.w)) return false;
+    float len2 = p.orientation.x * p.orientation.x + p.orientation.y * p.orientation.y +
+                 p.orientation.z * p.orientation.z + p.orientation.w * p.orientation.w;
+    return std::fabs(len2 - 1.0f) <= 1e-4f;
+}
+
+static bool ValidFov(const XrFovf& f) {
+    constexpr float limit = 1.57079632679f; // pi/2: the tangent must stay finite
+    return std::isfinite(f.angleLeft) && std::isfinite(f.angleRight) &&
+           std::isfinite(f.angleUp) && std::isfinite(f.angleDown) &&
+           f.angleLeft < 0 && f.angleLeft > -limit && f.angleRight > 0 && f.angleRight < limit &&
+           f.angleUp > 0 && f.angleUp < limit && f.angleDown < 0 && f.angleDown > -limit;
+}
+
 // Yaw-only origin taken from the current head pose.
 void UpdateOrigin(XrTime time) {
     XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
     if (XR_FAILED(xrLocateSpace(s.view, s.local, time, &loc))) return;
     const XrSpaceLocationFlags need = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
-    if ((loc.locationFlags & need) != need) return;
+    if ((loc.locationFlags & need) != need || !ValidPose(loc.pose)) return;
     Quat q = {loc.pose.orientation.x, loc.pose.orientation.y, loc.pose.orientation.z, loc.pose.orientation.w};
     V3 fwd = QRotate(q, {0, 0, -1});
     float yaw = atan2f(-fwd.x, -fwd.z);
@@ -958,10 +977,17 @@ bool Xr_BeginFrame() {
     XrViewState vs{XR_TYPE_VIEW_STATE};
     XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
     uint32_t count = 0;
+    constexpr XrViewStateFlags need = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT;
     if (XR_FAILED(xrLocateViews(s.session, &li, &vs, 2, &count, views)) || count != 2 ||
-        !(vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT)) {
+        (vs.viewStateFlags & need) != need) {
         ++s_poseEpoch;
         return false;
+    }
+    for (const auto& view : views) {
+        if (!ValidPose(view.pose) || !ValidFov(view.fov)) {
+            ++s_poseEpoch;
+            return false;
+        }
     }
 
     Quat invOrigin = QConj(s.originRot);
@@ -995,36 +1021,68 @@ bool Xr_SetSharedTextures(HANDLE eye0, HANDLE eye1, HANDLE hud, int width, int h
     }
 #endif
     if (!s.dev) return false;      // no headset session (a flat screen): nothing to share them with
+    ID3D11Texture2D* textures[3] = {};
+    ID3D11ShaderResourceView* srvs[3] = {};
+    Swapchain chains[3];
+    auto discardStaged = [&] {
+        for (int i = 0; i < 3; i++) {
+            if (srvs[i]) srvs[i]->Release();
+            if (textures[i]) textures[i]->Release();
+            DestroySwapchain(chains[i]);
+        }
+    };
     for (int i = 0; i < 3; i++) {
-        if (s.eyeSrv[i]) s.eyeSrv[i]->Release();
-        if (s.eyeTex[i]) s.eyeTex[i]->Release();
-        s.eyeSrv[i] = nullptr;
-        s.eyeTex[i] = nullptr;
         HANDLE h = i == 0 ? eye0 : i == 1 ? eye1 : hud;
-        if (FAILED(s.dev->OpenSharedResource(h, __uuidof(ID3D11Texture2D), (void**)&s.eyeTex[i]))) {
+        if (FAILED(s.dev->OpenSharedResource(h, __uuidof(ID3D11Texture2D), (void**)&textures[i]))) {
             Log("XR: OpenSharedResource failed for eye %d", i);
+            discardStaged();
             return false;
         }
-        if (FAILED(s.dev->CreateShaderResourceView(s.eyeTex[i], nullptr, &s.eyeSrv[i]))) {
+        if (FAILED(s.dev->CreateShaderResourceView(textures[i], nullptr, &srvs[i]))) {
             Log("XR: CreateShaderResourceView failed for eye %d", i);
+            discardStaged();
             return false;
         }
     }
+    for (int i = 0; i < 3; i++) {
+        if (!CreateSwapchain(chains[i], width, height)) {
+            discardStaged();
+            return false;
+        }
+    }
+    // Every replacement is ready: publish the set without any failing calls left.
+    for (int i = 0; i < 3; i++) {
+        if (s.eyeSrv[i]) s.eyeSrv[i]->Release();
+        if (s.eyeTex[i]) s.eyeTex[i]->Release();
+        s.eyeSrv[i] = srvs[i];
+        s.eyeTex[i] = textures[i];
+        std::swap(s.chains[i], chains[i]);
+        DestroySwapchain(chains[i]);
+    }
     s.eyeW = width;
     s.eyeH = height;
-    for (auto& c : s.chains)
-        if (!CreateSwapchain(c, width, height)) return false;
     Log("XR: shared eye textures %dx%d attached", width, height);
     return true;
+}
+
+static bool WaitSwapchainImage(XrSwapchain handle) {
+    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wi.timeout = XR_INFINITE_DURATION;
+    XrResult r = xrWaitSwapchainImage(handle, &wi);
+    if (r == XR_SUCCESS) return true;
+    Log("XR: xrWaitSwapchainImage failed: %s", ResultStr(r));
+    // Waiting failures, including XR_TIMEOUT_EXPIRED, still leave an acquired image to release.
+    XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    XrResult released = xrReleaseSwapchainImage(handle, &ri);
+    if (released != XR_SUCCESS) Log("XR: cleanup xrReleaseSwapchainImage failed: %s", ResultStr(released));
+    return false;
 }
 
 static bool BlitToSwapchain(Swapchain& sc, ID3D11ShaderResourceView* srv, bool keepAlpha = false) {
     uint32_t index = 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     XR_CHECK(xrAcquireSwapchainImage(sc.handle, &ai, &index));
-    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-    wi.timeout = XR_INFINITE_DURATION;
-    XR_CHECK(xrWaitSwapchainImage(sc.handle, &wi));
+    if (!WaitSwapchainImage(sc.handle)) return false;
 
     float params[4] = {s.formatSrgb ? 1.0f : 0.0f, keepAlpha ? 1.0f : 0.0f, 0, 0};
     s.ctx->UpdateSubresource(s.cbuf, 0, nullptr, params, 0, 0);
@@ -1052,9 +1110,7 @@ static bool ClearSwapchain(Swapchain& sc) {
     uint32_t index = 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     XR_CHECK(xrAcquireSwapchainImage(sc.handle, &ai, &index));
-    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-    wi.timeout = XR_INFINITE_DURATION;
-    XR_CHECK(xrWaitSwapchainImage(sc.handle, &wi));
+    if (!WaitSwapchainImage(sc.handle)) return false;
     const float black[4] = {0, 0, 0, 1};
     s.ctx->ClearRenderTargetView(sc.rtvs[index], black);
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -1098,7 +1154,8 @@ void Xr_EndFrame(LayerMode mode, float tanX, float tanY, bool withHud) {
 #endif
 
     double endStart = XrSeconds();
-    bool ready = viewsValid && s.frameState.shouldRender && s.eyeSrv[0] && s.chains[0].handle;
+    bool ready = viewsValid && s.frameState.shouldRender && s.eyeSrv[0] &&
+                 s.chains[0].handle && s.chains[1].handle;
     XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                              {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
@@ -1107,7 +1164,7 @@ void Xr_EndFrame(LayerMode mode, float tanX, float tanY, bool withHud) {
     const XrCompositionLayerBaseHeader* layers[2];
     uint32_t layerCount = 0;
 
-    if (ready && mode == LayerMode::Stereo) {
+    if (ready && s.eyeSrv[1] && mode == LayerMode::Stereo) {
         bool ok = true;
         for (int i = 0; i < 2 && ok; i++) {
             ok = BlitToSwapchain(s.chains[i], s.eyeSrv[i]);
@@ -1123,7 +1180,8 @@ void Xr_EndFrame(LayerMode mode, float tanX, float tanY, bool withHud) {
             proj.views = pv;
             layers[layerCount++] = (XrCompositionLayerBaseHeader*)&proj;
         }
-        if (ok && withHud && s.chains[2].handle && BlitToSwapchain(s.chains[2], s.eyeSrv[2], true)) {
+        if (ok && withHud && s.eyeSrv[2] && s.chains[2].handle &&
+            BlitToSwapchain(s.chains[2], s.eyeSrv[2], true)) {
             // Seat-locked transparent panel in front of the driver.
             V3 offset = QRotate(s.originRot, {g_cfg.hudRight, g_cfg.hudHeight, -g_cfg.hudDistance});
             // Premultiplied: the game's HUD blends leave its colour multiplied by its alpha, which

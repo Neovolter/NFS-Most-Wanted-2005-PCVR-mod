@@ -50,17 +50,28 @@ void Chunk(Bytes& out, uint32_t id, const Bytes& body) {
     out.insert(out.end(), body.begin(), body.end());
 }
 
+// A chunk's payload range, validated without adding an untrusted size to an offset.
+bool ChunkRange(const Bytes& d, size_t off, uint32_t size, size_t* body, size_t* end) {
+    if (off > d.size() || d.size() - off < 8) return false;
+    if ((size_t)size > d.size() - off - 8) return false;
+    *body = off + 8;
+    *end = *body + (size_t)size;
+    return true;
+}
+
 // The chunk `id` among the chunks in [start, end): its offset, or false.
 bool Find(const Bytes& d, size_t start, size_t end, uint32_t id, size_t* at, uint32_t* size) {
-    for (size_t off = start; off + 8 <= end;) {
+    if (start > end || end > d.size()) return false;
+    for (size_t off = start; end - off >= 8;) {
         uint32_t c = U32(d, off), s = U32(d, off + 4);
-        if (off + 8 + s > end) return false;
+        size_t body = off + 8;
+        if ((size_t)s > end - body) return false;
         if (c == id) {
             *at = off;
             *size = s;
             return true;
         }
-        off += 8 + s;
+        off = body + (size_t)s;
     }
     return false;
 }
@@ -106,45 +117,63 @@ bool IconPack_Build(const std::string& gameDir, std::string* error) {
     size_t t0 = 0;
     uint32_t tsize = 0;
     bool found = false;
-    for (size_t off = 0; off + 8 <= src.size() && !found;) {
+    for (size_t off = 0; off <= src.size() && src.size() - off >= 8 && !found;) {
         uint32_t c = U32(src, off), s = U32(src, off + 4);
-        if (off + 8 + s > src.size()) break;
-        size_t look = std::min<size_t>(512, src.size() - off);
+        size_t chunkBody, chunkEnd;
+        if (!ChunkRange(src, off, s, &chunkBody, &chunkEnd)) break;
+        size_t look = std::min<size_t>(512, chunkEnd - off);
         static const char kName[] = "FrontEndTextures.tpk";
         if (c == 0xB3300000 && std::search(src.begin() + off, src.begin() + off + look, kName, kName + sizeof(kName) - 1) !=
                                    src.begin() + off + look) {
             t0 = off, tsize = s, found = true;
             break;
         }
-        off += 8 + s;
+        off = chunkEnd;
     }
-    if (!found) return *error = "FrontEndTextures.tpk not found in FrontB.lzc", false;
+    size_t topBody, topEnd;
+    if (!found || !ChunkRange(src, t0, tsize, &topBody, &topEnd))
+        return *error = "FrontEndTextures.tpk not found in FrontB.lzc", false;
     size_t hp, dp, infos, fmts, head, data;
     uint32_t hsize, dsize, infosSize, fmtsSize, headSize, dataSize;
-    if (!Find(src, t0 + 8, t0 + 8 + tsize, 0xB3310000, &hp, &hsize) ||
-        !Find(src, t0 + 8, t0 + 8 + tsize, 0xB3320000, &dp, &dsize) ||
-        !Find(src, hp + 8, hp + 8 + hsize, 0x33310004, &infos, &infosSize) ||
-        !Find(src, hp + 8, hp + 8 + hsize, 0x33310005, &fmts, &fmtsSize) ||
-        !Find(src, hp + 8, hp + 8 + hsize, 0x33310001, &head, &headSize) ||
-        !Find(src, dp + 8, dp + 8 + dsize, 0x33320002, &data, &dataSize) || headSize < 124)
+    size_t headerBody, headerEnd, dataBody, dataEnd;
+    if (!Find(src, topBody, topEnd, 0xB3310000, &hp, &hsize) ||
+        !Find(src, topBody, topEnd, 0xB3320000, &dp, &dsize) ||
+        !ChunkRange(src, hp, hsize, &headerBody, &headerEnd) ||
+        !ChunkRange(src, dp, dsize, &dataBody, &dataEnd))
         return *error = "unexpected layout of FrontEndTextures.tpk", false;
-    size_t dataStart = data + 8 + 0x78;
+    size_t infoBody, infoEnd, formatBody, formatEnd, headBody, headEnd;
+    if (!Find(src, headerBody, headerEnd, 0x33310004, &infos, &infosSize) ||
+        !Find(src, headerBody, headerEnd, 0x33310005, &fmts, &fmtsSize) ||
+        !Find(src, headerBody, headerEnd, 0x33310001, &head, &headSize) ||
+        !ChunkRange(src, infos, infosSize, &infoBody, &infoEnd) ||
+        !ChunkRange(src, fmts, fmtsSize, &formatBody, &formatEnd) ||
+        !ChunkRange(src, head, headSize, &headBody, &headEnd) || headEnd - headBody < 124)
+        return *error = "unexpected layout of FrontEndTextures.tpk", false;
+    if (infosSize % 124 != 0 || fmtsSize % 32 != 0 || infosSize / 124 != fmtsSize / 32)
+        return *error = "unexpected layout of FrontEndTextures.tpk", false;
+    size_t textureBody, textureEnd;
+    if (!Find(src, dataBody, dataEnd, 0x33320002, &data, &dataSize) ||
+        !ChunkRange(src, data, dataSize, &textureBody, &textureEnd) || dataSize < 0x78)
+        return *error = "unexpected layout of FrontEndTextures.tpk", false;
+    size_t dataStart = textureBody + 0x78;
+    size_t dataBytes = textureEnd - dataStart;
     std::vector<Picked> picked;
-    for (uint32_t k = 0; k < infosSize / 124; k++) {
-        size_t e = infos + 8 + k * 124;
+    for (size_t k = 0; k < infosSize / 124; k++) {
+        size_t e = infoBody + k * 124;
         char name[25] = {};
         memcpy(name, &src[e + 0x0C], 24);
         for (const char* icon : kIcons) {
             if (strcmp(name, icon) != 0) continue;
-            size_t f = fmts + 8 + k * 32;
+            size_t f = formatBody + k * 32;
             uint32_t offset = U32(src, e + 0x30), size = U32(src, e + 0x38);
-            if (f + 32 > src.size() || dataStart + offset + size > src.size())
+            if ((size_t)offset > dataBytes || (size_t)size > dataBytes - (size_t)offset)
                 return *error = std::string("bad texture data for ") + icon, false;
             Picked p;
             p.hash = U32(src, e + 0x24);
             p.info.assign(src.begin() + e, src.begin() + e + 124);
             p.format.assign(src.begin() + f, src.begin() + f + 32);
-            p.pixels.assign(src.begin() + dataStart + offset, src.begin() + dataStart + offset + size);
+            p.pixels.assign(src.begin() + dataStart + (size_t)offset,
+                            src.begin() + dataStart + (size_t)offset + (size_t)size);
             picked.push_back(p);
         }
     }
@@ -152,7 +181,7 @@ bool IconPack_Build(const std::string& gameDir, std::string* error) {
     std::sort(picked.begin(), picked.end(), [](const Picked& a, const Picked& b) { return a.hash < b.hash; });
 
     uint32_t packHash = BHash(kPackName);
-    Bytes header(src.begin() + head + 8, src.begin() + head + 8 + 124);
+    Bytes header(src.begin() + headBody, src.begin() + headBody + 124);
     std::fill(header.begin() + 0x04, header.begin() + 0x60, 0);
     memcpy(&header[0x04], "INGAME", 6);
     memcpy(&header[0x20], kPackName, sizeof(kPackName) - 1);

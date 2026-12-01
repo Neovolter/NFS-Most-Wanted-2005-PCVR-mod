@@ -45,11 +45,20 @@ static inline float Smoothstep(float a, float b, float x) {
 // ---------------------------------------------------------------------------
 // Configuration (nfsmw_gameplay.ini next to speed.exe)
 // ---------------------------------------------------------------------------
+// Strict whole-string numeric parsing. Malformed, non-finite or out-of-range input returns def.
+float ParseFloat(const std::string& value, float def);
+int ParseInt(const std::string& value, int def);
+
 constexpr int kMaxJoys = 8;
 constexpr int kMaxGears = 7;    // forward gears on the shifter
 
 struct Config {
     bool enabled = true;
+    float raceTrafficFloor = 75.0f; // offline race density floor; -1 keeps event settings
+    float careerTrafficMultiplier = 3.0f; // 1..10x offline traffic rate/type limits; drag excluded
+    float opponentSpeed = 1.0f; // Career AI target speed multiplier; player/cops/traffic unchanged
+    float tollboothTimeBonus = 0.0f; // seconds, once per tollbooth start/restart
+    float engineSmokeBack = 0.0f; // [Smoke.<car>] only, never a class/group tuning value
 
     // [Devices] JoyN = name substring; empty = Nth attached game controller
     std::string joyName[kMaxJoys];
@@ -180,6 +189,7 @@ struct Config {
     float offroadGrip = 0.95f;      // tyre grip on grass, dirt, mud, gravel, sand
     float rainGrip = 0.9f;          // tyre grip in the rain
     float downforce = 0.7f;         // times the game's own aerodynamic downforce (below 0: lift), per car
+    bool  downforceSquared = true;  // the downforce grows with the square of the speed (as real aero), not linearly
     float downforceMatch = 250.0f;  // km/h where the squared downforce equals the game's (times Downforce)
     float loadSensitivity = 0.2f;   // a tyre's grip limit grows with load^(1 - this), around its static load (0 = the game's)
     float tyreSlideGrip = 0.85f;    // side grip of a tyre sliding well past its peak, compared with the peak (1 = the game's tyres), per car
@@ -187,7 +197,7 @@ struct Config {
     float rollBalance = 0.0f;       // anti-roll bar stiffness moved to the front (+, understeer) or rear (-), per car
     float suspFirmness = 1.0f;      // springs and anti-roll bars times this, dampers by its square root (per car)
     float wallBounce = 0.0f;        // share of the game's wall rebound the player's car keeps (0 = none)
-    int   logPhysics = 0;           // 1: a physics line every second while driving (aero, grip factors)
+    int   logPhysics = 0;           // 1: physics diagnostics only while the telemetry panel is visible
     float slideWheelspin = 0.5f;    // driven wheels past the limit spin up: the game's tie to the road ^(1 + 15 * this) (0 = the game's)
     float frictionCircle = 1.0f;    // a driven tyre's side force kept within the grip its drive torque leaves (0 = off, above 1 exaggerated)
     float gravity = 1.0f;

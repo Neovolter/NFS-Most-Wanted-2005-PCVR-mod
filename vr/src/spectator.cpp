@@ -151,6 +151,20 @@ float Seconds() {
 
 } // namespace
 
+void Spectator_Reset() {
+    // State blocks are device-owned and cannot cross Reset. The reprojection pixel shader is not
+    // in a pool: keep both it and the compile-failure flag so it can be reused after Reset.
+    if (s_state) s_state->Release();
+    s_state = nullptr;
+}
+
+void Spectator_Release() {
+    Spectator_Reset();
+    if (s_reproject) s_reproject->Release();
+    s_reproject = nullptr;
+    s_shaderFailed = false;
+}
+
 SpectatorMode Spectator_Mode() {
     LoadMode();
     return s_mode;

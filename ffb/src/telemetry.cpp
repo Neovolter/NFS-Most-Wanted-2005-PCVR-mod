@@ -5,6 +5,7 @@
 //
 // speed.exe v1.3 addresses and vtable slots (from the dbalatoni13/nfsmw symbol map):
 #include "telemetry.h"
+#include "kerb_detector.h"
 #include <math.h>
 #include <string.h>
 
@@ -84,6 +85,7 @@ bool Plausible(uintptr_t p) { return p >= 0x10000 && p < 0x7FFF0000; }
 CRITICAL_SECTION s_lock;
 Telemetry s_cur;
 uint32_t s_seq;
+KerbDetector s_kerbs;
 
 // Game thread state: the previous sample, and the car as the collision hook sees it.
 struct {
@@ -226,6 +228,19 @@ void THISCALL Hook_OnCollision(void* self, const uint8_t* info) {
 }
 
 // Wheels 0 and 1 are the front axle, 2 and 3 the rear (the game's order).
+void SampleWheelLoads(void* susp, Telemetry& t) {
+    for (unsigned i = 0; i < 4; ++i) {
+        bool onGround = VCallI<bool>(susp, kIsWheelOnGround, i);
+        t.tireOnGround[i] = onGround;
+        if (i < 2 && onGround) {
+            t.frontOnGround++;
+            float load = VCallI<float>(susp, kGetWheelLoad, i);
+            t.frontLoadEach[i] = isfinite(load) && load > 0.0f ? load : 0.0f;
+            t.frontLoad += t.frontLoadEach[i];
+        }
+    }
+}
+
 void Sample(void* player) {
     Telemetry t;
     struct {
@@ -282,17 +297,7 @@ void Sample(void* player) {
         pos[i] = *VCallI<const Vec3*>(susp, kGetWheelPos, i);
         vel[i] = *VCallI<const Vec3*>(susp, kGetWheelVelocity, i);
     }
-    bool onGround[4];
-    for (unsigned i = 0; i < 4; ++i) {
-        onGround[i] = VCallI<bool>(susp, kIsWheelOnGround, i);
-        t.tireOnGround[i] = onGround[i];
-        if (i < 2 && onGround[i]) {
-            t.frontOnGround++;
-            float load = VCallI<float>(susp, kGetWheelLoad, i);
-            t.frontLoadEach[i] = isfinite(load) && load > 0.0f ? load : 0.0f;
-            t.frontLoad += load;
-        }
-    }
+    SampleWheelLoads(susp, t);
     t.wheelsOnGround = VCall0<int>(susp, kGetNumWheelsOnGround);
     float steer = 0.5f * (VCallI<float>(susp, kGetWheelSteer, 0) + VCallI<float>(susp, kGetWheelSteer, 1)) * 360.0f;
     t.steerDeg = steer > -90.0f && steer < 90.0f ? steer : 0.0f;
@@ -381,7 +386,7 @@ void Sample(void* player) {
         int slipN = 0;
         for (int i = 0; i < 2; ++i) {
             uintptr_t tire = *(uintptr_t*)((char*)susp + kRacerTires + i * 4);
-            if (!onGround[i] || !Plausible(tire)) continue;
+            if (!t.tireOnGround[i] || !Plausible(tire)) continue;
             float s = *(const float*)(tire + kTireSlipAngle) * 360.0f;
             if (!(s > -90.0f && s < 90.0f)) continue;
             t.frontSlipEachDeg[i] = s;
@@ -393,7 +398,7 @@ void Sample(void* player) {
         t.frontEachKnown = slipN == 2 && t.frontLoadEach[0] > 0.0f && t.frontLoadEach[1] > 0.0f;
         for (int i = 0; i < 2; ++i) {
             uintptr_t tire = *(uintptr_t*)((char*)susp + kRacerTires + i * 4);
-            if (!onGround[i] || !Plausible(tire)) continue;
+            if (!t.tireOnGround[i] || !Plausible(tire)) continue;
             uintptr_t layout = *(uintptr_t*)(tire + kTireSurface + kInstLayout);
             if (!Plausible(layout)) continue;
             // The surface's name (simsurface CollectionName): asphalt, grass, grass_shoulder, dirt...
@@ -424,10 +429,17 @@ void Sample(void* player) {
         if (!(comp[i] > -10.0f && comp[i] < 10.0f)) comp[i] = s_prev.comp[i];
         float cv = continuous ? Clamp((comp[i] - s_prev.comp[i]) / (float)dt, -20.0f, 20.0f) : 0.0f;
         float k = continuous ? Clamp((float)dt / 0.15f, 0.0f, 1.0f) : 1.0f;
+        // Measure the transient BEFORE advancing the slow filter. Otherwise a
+        // long physics tick attenuates precisely the short hit we want to keep.
+        t.bump[i] = t.tireOnGround[i] && continuous ? cv - s_prev.compVelSlow[i] : 0.0f;
         s_prev.compVelSlow[i] += (cv - s_prev.compVelSlow[i]) * k;
-        t.bump[i] = onGround[i] && continuous ? cv - s_prev.compVelSlow[i] : 0.0f;
         s_prev.comp[i] = comp[i];
     }
+    s_kerbs.Sample(t.bump, continuous, t.time);
+    t.kerbSeq = s_kerbs.seq;
+    t.kerbHit = s_kerbs.hit;
+    t.kerbDir = s_kerbs.dir;
+    t.kerbTime = s_kerbs.time;
     if (continuous)
         t.yawRate = Dot(fwd - s_prev.fwd, right) / (float)dt;
     if (trace.have)

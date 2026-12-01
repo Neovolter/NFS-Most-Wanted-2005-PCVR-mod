@@ -44,6 +44,9 @@
 #include "controls.h"
 #include "flow.h"
 #include "patch.h"
+#include "shift_direction.h"
+#include "impact_damage.h"
+#include "telemetry.h"
 #include <math.h>
 #include <stdio.h>
 #include <psapi.h>
@@ -62,7 +65,11 @@ constexpr uintptr_t kEngineSimulate = 0x6AF740;     // void EngineRacer::OnTaskS
 // this rpm. Here, fsub [esi+0x8C] makes that 1 - throttle (x87: 1, engine braking).
 constexpr uintptr_t kEngineBrakeWeight = 0x6AFAEB;
 constexpr int kER_Throttle = 0x8C;
+#ifdef NFSMW_GAMEPLAY_TEST
+extern uintptr_t kIListFind;
+#else
 constexpr uintptr_t kIListFind = 0x5D59F0;          // IUnknown* UTL::COM::Object::_IList::Find(void*)
+#endif
 constexpr uintptr_t kITransmissionHandle = 0x404010;// ITransmission::_IHandle (its address is the key)
 constexpr uintptr_t kGetDiffAngVel = 0x692140;      // float EngineRacer::GetDifferentialAngularVelocity(bool)
 constexpr uintptr_t kGetGearRatio = 0x691AC0;       // float EngineRacer::GetGearRatio(unsigned)
@@ -74,7 +81,11 @@ constexpr uintptr_t kUseRevLimiter = 0x6A05E0;
 constexpr uintptr_t kSlotEngineTorque = 0x8AB7A8;   // EngineRacer vtable: float GetEngineTorque(float rpm)
 constexpr uintptr_t kGetEngineTorque = 0x691D40;
 constexpr uintptr_t kSlotRepair = 0x8AB6B4;         // EngineRacer IEngineDamage vtable: void Repair()
+#ifdef NFSMW_GAMEPLAY_TEST
+extern uintptr_t kRepair;
+#else
 constexpr uintptr_t kRepair = 0x691AA0;
+#endif
 constexpr uintptr_t kBlow = 0x6A06E0;               // bool EngineRacer::Blow() (IEngineDamage this)
 constexpr uintptr_t kIDamageableHandle = 0x405000;  // IDamageable::_IHandle; vtbl[4] ResetDamage, vtbl[7] Destroy
 constexpr uintptr_t kDestroy = 0x69C540;            // void DamageVehicle::Destroy() (IDamageable this)
@@ -89,7 +100,11 @@ constexpr uintptr_t kCanDoGameBreaker = 0x6EDC90;   // bool LocalPlayer::CanDoGa
 constexpr uintptr_t kMomentGetKind = 0x469B10;     // UCrc32 MGamePlayMoment::_GetKind() (returned through a pointer)
 constexpr uintptr_t kMessageDeliver = 0x65FAF0;     // void Hermes::Message::Deliver()
 constexpr uintptr_t kStringHash32 = 0x5CC240;       // unsigned stringhash32(const char*)
+#ifdef NFSMW_GAMEPLAY_TEST
+extern uintptr_t kRaceStatus;
+#else
 constexpr uintptr_t kRaceStatus = 0x91E000;         // GRaceStatus* GRaceStatus::fObj; +0x1960 mPlayMode (0 = roaming)
+#endif
 constexpr int kRS_RaceParms = 0x1968;               // GRaceStatus: the race's parameters, null outside a race
 constexpr uintptr_t kCallRenderHud = 0x6E75A7;      // eDisplayFrame: call sub_6E6E40 (HUD / frontend), before EndScene
 constexpr uintptr_t kRenderHud = 0x6E6E40;          // void __cdecl(int)
@@ -190,10 +205,9 @@ struct {
     bool autoShift = true;      // the game's automatic gearbox drives the player's car
     double simSeen = -1e9;      // last OnTaskSimulate of the player's engine
     bool menuOpen = false;      // tuning menu wants the car's controls blocked
-    bool menuBlocked = false;   // ... and we blocked them
+    bool inputBlockClaimed = false; // the shared block is held for the menu / totaled owners
     int damageStep = 0;         // last logged tenth of damage
     bool totaled = false;       // the player's car is destroyed (health 0)
-    bool totaledBlocked = false;// ... in free roam, and we blocked its controls
     double totaledMsg = 0;      // when the free roam "totaled" message was last shown
     bool wearLogged = false;    // last logged WearApplies
     int inputBlocked = -1;      // last logged state of the player's input block (-1 = none yet)
@@ -230,6 +244,8 @@ float Engagement(float pedal) {
 
 // Driven wheels turning against the requested direction (e.g. reverse while rolling forward)?
 bool WrongDirection(uint8_t* eng, int gear) {
+    // Allow engaging first while rolling back slowly. Clutch/rev-match checks still apply.
+    if (FirstGearRollbackAllowed(gear, Physics_PlayerSpeed())) return false;
     float w = ((GetDiffAngVel_t)kGetDiffAngVel)(eng, false);   // rad/s, + forward
     if (gear == G_REVERSE) return w > 3.0f;
     return w < -3.0f;
@@ -357,7 +373,7 @@ bool __fastcall Hook_DoShifting(void* ip, void*, int delta) {
         s.forcing = false;
         s.heat = 0.0f;
         s.heatStep = 0;
-        s.menuBlocked = false;
+        s.inputBlockClaimed = false;
         s.inputBlocked = -1;
         s.blown = eng && IsBlown(eng);
         if (eng) Log("player engine at %p%s", eng, s.blown ? " (blown)" : "");
@@ -538,16 +554,31 @@ bool PlayerInputBlocked(uint8_t* eng) {
     return input && ((Bool_t)Vtbl(input)[2])(input);
 }
 
-// While the menu is open the car's controls are blocked, so the menu keys don't also steer.
-// Only undone if we did it, and never while the engine is blown.
-void UpdateMenuBlock(uint8_t* eng) {
-    if (s.menuOpen && !s.menuBlocked && !PlayerInputBlocked(eng)) {
-        BlockPlayerInput(eng, true);
-        s.menuBlocked = true;
-    } else if (!s.menuOpen && s.menuBlocked) {
-        if (!IsBlown(eng)) BlockPlayerInput(eng, false);
-        s.menuBlocked = false;
+// The menu and a totaled car share one input-block boolean. Keep the ownership claim separate
+// from the requests so an external release is restored, and the last mod owner does the release.
+void UpdateInputBlock(uint8_t* eng) {
+    void* input = PlayerInput(eng);
+    if (!input) {
+        s.inputBlockClaimed = false;
+        return;
     }
+    bool wanted = s.menuOpen || s.totaled || IsBlown(eng);
+    bool blocked = PlayerInputBlocked(eng);
+    if (wanted) {
+        if (!blocked) {
+            BlockPlayerInput(eng, true);
+            s.inputBlockClaimed = PlayerInputBlocked(eng);
+        }
+        return;
+    }
+    if (s.inputBlockClaimed) {
+        if (blocked) BlockPlayerInput(eng, false);
+        s.inputBlockClaimed = false;
+    }
+}
+
+void UpdateMenuBlock(uint8_t* eng) {
+    UpdateInputBlock(eng);
 }
 
 bool InRace() {
@@ -560,24 +591,15 @@ bool InRace() {
 // until the game repairs it (safehouse).
 void UpdateTotaled(uint8_t* eng) {
     void* damage = PlayerDamageable(eng);
-    bool totaled = damage && ((Float_t)Vtbl(damage)[5])(damage) <= 0.0f;   // GetHealth
+    bool totaled = CarTotaled(damage && ((Float_t)Vtbl(damage)[5])(damage) <= 0.0f, IsBlown(eng));
     if (totaled != s.totaled) {
         s.totaled = totaled;
         s.totaledMsg = 0;
         Log("car %s", totaled ? (InRace() ? "totaled (race)" : "totaled (free roam)") : "no longer totaled");
-        if (!totaled && s.totaledBlocked) {
-            BlockPlayerInput(eng, false);
-            s.totaledBlocked = false;
-        }
     }
+    if (totaled && !InRace()) Field<bool>(eng, kER_Blown) = true;
+    UpdateInputBlock(eng);
     if (!totaled || InRace()) return;
-    if (!s.totaledBlocked) {
-        Field<bool>(eng, kER_Blown) = true;
-        if (!PlayerInputBlocked(eng)) {
-            BlockPlayerInput(eng, true);
-            s.totaledBlocked = true;
-        }
-    }
     if (Now() - s.totaledMsg > 6.0 && Hud_Message("TOTALED")) s.totaledMsg = Now();
 }
 
@@ -593,7 +615,6 @@ void PlayerEngineStep(uint8_t* eng) {
         void* damage = PlayerDamageable(eng);
         if (damage) ((Void_t)Vtbl(damage)[4])(damage);   // ResetDamage, repairs the engine too
         else ((Void_t)kRepair)(eng + kER_EngineDamage);
-        BlockPlayerInput(eng, false);
         s.heat = 0.0f;
         s.heatStep = 0;
     }
@@ -774,12 +795,13 @@ void __fastcall Hook_OnImpact(uint8_t* dv, void*, const float* arm, const float*
     if (!iface || iface < dv || iface >= dv + 0x100) return;   // not the player's car
     if (IsStaging(s.engine)) return;
     // Props (cones, barrels, signs, lamp posts) fly off without hurting the car.
-    if (other && ((Int_t)Vtbl(other)[1])(other) == kSimableSmackable) return;
+    // `other` can occasionally be freed/invalid; validate its vtable before dereferencing.
+    if (other && IsBadReadPtr(other, 8) == 0 && ((Int_t)Vtbl(other)[1])(other) == kSimableSmackable) return;
     void* rb = Field<void*>(dv, kDV_RigidBody);
     float mass = rb ? ((Float_t)Vtbl(rb)[6])(rb) : 0.0f;
     if (!(mass > 1.0f)) return;
     float dv_ms = force / mass;
-    float add = (dv_ms - g_cfg.damageMinImpact) * 0.01f * g_cfg.damageStrength;
+    float add = ImpactDamage(dv_ms, g_cfg.damageMinImpact, g_cfg.damageStrength, other == nullptr);
     if (g_cfg.logInputs) Log("damage: impact %.1f m/s (speed %.1f, mass %.0f)%s", dv_ms, speed, mass, add > 0 ? "" : " ignored");
     if (add > 0.0f) {
         AddDamage(s.engine, add, dv_ms);
@@ -919,11 +941,12 @@ namespace {
 // at each stage (the pedal, what the chassis took, what the engine used), the brakes, gear, clutch,
 // engine and gearbox rpm: where a launch loses the start of the pedal.
 void LogLaunch(uint8_t* eng) {
+    if (!PhysicsLogEnabled(g_cfg.logPhysics, Telemetry_Shown())) return;
     static double last;
     InputSnapshot in = Input_Get();
     float speed = Physics_PlayerSpeed() * 3.6f;
     double now = Now();
-    if (!g_cfg.logPhysics || in.pedal[0] < 0.02f || speed > 30.0f || now - last < 0.25) return;
+    if (in.pedal[0] < 0.02f || speed > 30.0f || now - last < 0.25) return;
     last = now;
     const Clutch& c = Field<Clutch>(eng, kER_Clutch);
     Log("launch: %4.1f km/h: pedal %.2f, chassis %.2f, engine %.2f; brake %.2f, handbrake %.2f; gear %d, clutch %d "
@@ -997,6 +1020,16 @@ void* Game_PlayerInterface(void* handle) {
 }
 
 void Game_SetMenuOpen(bool open) { s.menuOpen = open; }
+
+void Game_ReleaseRaceInputBlock() {
+    if (!s.engine) return;
+    UpdateInputBlock(s.engine);
+    if (s.menuOpen || s.totaled || IsBlown(s.engine)) return;
+    if (PlayerInputBlocked(s.engine)) {
+        Log("race start: the player's input was blocked, unblocked");
+        BlockPlayerInput(s.engine, false);
+    }
+}
 
 void Game_PlayMoment(uint32_t moment) {
     if (moment) PlayMoment(moment);

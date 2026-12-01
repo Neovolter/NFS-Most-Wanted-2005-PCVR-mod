@@ -9,5 +9,11 @@ g++ -std=c++17 -O2 -Wall -Wno-delete-non-virtual-dtor -Wno-stringop-truncation -
 build/menu_input_tests.exe
 build/device_input_tests.exe
 g++ -std=c++17 -O2 -Wall -Wno-delete-non-virtual-dtor -Wno-stringop-truncation -static \
+    -o build/config_tests.exe tests/config_tests.cpp
+build/config_tests.exe
+g++ -std=c++17 -O2 -Wall -Wno-delete-non-virtual-dtor -Wno-stringop-truncation -static \
+    -o build/telemetry_tests.exe tests/telemetry_tests.cpp
+build/telemetry_tests.exe
+g++ -std=c++17 -O2 -Wall -Wno-delete-non-virtual-dtor -Wno-stringop-truncation -static \
     -o build/ffb_tests.exe tests/ffb_tests.cpp -ldxguid -lwinmm
 build/ffb_tests.exe

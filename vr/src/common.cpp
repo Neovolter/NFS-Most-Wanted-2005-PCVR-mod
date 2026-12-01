@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <math.h>
 #include <cmath>
 
@@ -91,7 +92,14 @@ static float ReadFloat(const char* ini, const char* key, float def) {
     char buf[64], defs[64];
     snprintf(defs, sizeof(defs), "%g", def);
     GetPrivateProfileStringA("VR", key, defs, buf, sizeof(buf), ini);
-    return (float)atof(buf);
+    errno = 0;
+    char* end = nullptr;
+    double parsed = strtod(buf, &end);
+    if (end == buf || errno == ERANGE || !std::isfinite(parsed)) return def;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end) return def;
+    float value = (float)parsed;
+    return std::isfinite(value) ? value : def;
 }
 
 static int ReadInt(const char* ini, const char* key, int def) {
@@ -113,6 +121,7 @@ void LoadConfig() {
     c.disableVSync = ReadInt(ini, "DisableVSync", c.disableVSync) != 0;
     c.worldScale = ReadFloat(ini, "WorldScale", c.worldScale);
     c.fovScale = ReadFloat(ini, "FovScale", c.fovScale);
+    if (!(c.fovScale > 0.0f && std::isfinite(c.fovScale))) c.fovScale = 1.0f;
     GetPrivateProfileStringA("VR", "Resolution", c.resolution, c.resolution, sizeof(c.resolution), ini);
     c.resolutionScale = ReadFloat(ini, "ResolutionScale", c.resolutionScale);
     c.levelRoll = ReadFloat(ini, "LevelRoll", c.levelRoll);
@@ -122,7 +131,7 @@ void LoadConfig() {
     c.hudDistance = ReadFloat(ini, "HudDistance", c.hudDistance);
     c.hudWidth = ReadFloat(ini, "HudWidth", c.hudWidth);
     c.nearZ = ReadFloat(ini, "NearZ", c.nearZ);
-    if (!(c.nearZ >= 0.0f)) c.nearZ = 0.0f;
+    if (!(c.nearZ >= 0.0f && std::isfinite(c.nearZ))) c.nearZ = 0.0f;
     c.depthSplit = ReadInt(ini, "DepthSplit", 1) ? 1.0f : 0.0f;
     c.worldNearZ = ReadFloat(ini, "WorldNearZ", c.worldNearZ);
     if (!(c.worldNearZ >= 0.05f)) c.worldNearZ = 0.05f;
@@ -175,6 +184,8 @@ void LoadConfig() {
     c.spectatorWidth = ReadInt(ini, "SpectatorWidth", c.spectatorWidth);
     c.seat = ReadInt(ini, "Seat", c.seat) != 0;
     c.hideHead = ReadInt(ini, "HideHead", c.hideHead) != 0;
+    c.cinematicCameras = ReadInt(ini, "CinematicCameras", 1) != 0 ? 1.0f : 0.0f;
+    c.showCustomDriverModel = ReadInt(ini, "ShowCustomDriverModel", 0) != 0 ? 1.0f : 0.0f;
     c.hideArms = ReadInt(ini, "HideArms", 1) != 0 ? 1.0f : 0.0f;
     c.wheelOverHud = ReadInt(ini, "WheelOverHud", 0) != 0 ? 1.0f : 0.0f;
     c.hudPerCar = ReadInt(ini, "HudPerCar", 0) != 0 ? 1.0f : 0.0f;

@@ -24,7 +24,11 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
+#ifdef _MSC_VER
 #include <intrin.h>
+#else
+#define _ReturnAddress() __builtin_return_address(0)
+#endif
 
 // ---------------------------------------------------------------------------
 // Real d3d9.dll
@@ -36,7 +40,8 @@ template <typename T> static T Real(const char* name) {
     if (!s_real) {
         char path[MAX_PATH];
         GetSystemDirectoryA(path, MAX_PATH);
-        strcat_s(path, "\\d3d9.dll");
+        size_t len = strlen(path);
+        snprintf(path + len, sizeof(path) - len, "\\d3d9.dll");
         s_real = LoadLibraryA(path);
     }
     return s_real ? (T)GetProcAddress(s_real, name) : nullptr;
@@ -73,17 +78,23 @@ static IDirect3DTexture9* s_modOverlayTex;
 static IDirect3DSurface9* s_modOverlaySurf;
 
 static IDirect3DSurface9* s_backBuffer;   // held while the HUD phase is active
+static IDirect3DSurface9* s_frameRT;      // render target/depth held from the frame's first eye
+static IDirect3DSurface9* s_frameDS;
 static bool s_hudPhase, s_hudValid;
+static DWORD s_hudColorWrite, s_hudSeparateAlpha, s_hudBlendOpAlpha, s_hudSrcBlendAlpha, s_hudDestBlendAlpha;
+static bool s_hudStateSaved;              // the five render states HudAlphaAsCoverage/colour-write change
 static int s_hudInEyes;                   // eyes this frame with the HUD drawn into them (steering wheel over the HUD)
 static bool s_skipPostPass;               // another mod's full-screen pass on the HUD layer, until EndScene
 static int s_eyeW, s_eyeH;
 static bool s_eyeOk;
 static IDirect3DQuery9* s_fence;
+static HRESULT s_lastFenceFailure = S_OK;
 static int s_dumpRequested; // frames left to dump
 static int s_dumpIndex;
 
 static void* s_hideTex[3];               // draws sampling these are left out (the HUD mirror)
 static void* s_boundTex[4];              // textures bound to stages 0..3
+static void* s_curIndices;               // index buffer the game last set
 static bool s_texHidden;                 // one of them is hidden
 
 // 16x anisotropic filtering ([VR] Anisotropic): a sampler the game sets to linear minification is
@@ -105,6 +116,17 @@ static bool IsDepthFormat(D3DFORMAT f) {
            f == (D3DFORMAT)MAKEFOURCC('D', 'F', '2', '4') || f == (D3DFORMAT)MAKEFOURCC('R', 'A', 'W', 'Z');
 }
 
+// The cache stores borrowed addresses. Texture creation invalidates a matching address before
+// classifying the new resource, so a reused colour-texture address cannot inherit depth filtering.
+static bool IsDepthTexture(IDirect3DBaseTexture9* tex) {
+    return tex && std::find(s_depthTex.begin(), s_depthTex.end(), (void*)tex) != s_depthTex.end();
+}
+
+static void ForgetDepthTexture(void* tex) {
+    if (!tex) return;
+    s_depthTex.erase(std::remove(s_depthTex.begin(), s_depthTex.end(), tex), s_depthTex.end());
+}
+
 static DWORD EffectiveMinFilter(DWORD stage) {
     DWORD f = s_gameMinFilter[stage];
     return s_anisoLevel && (f == D3DTEXF_LINEAR || f == D3DTEXF_ANISOTROPIC) && !s_stageDepth[stage] ? (DWORD)D3DTEXF_ANISOTROPIC : f;
@@ -120,12 +142,54 @@ static void ApplyMinFilter(IDirect3DDevice9* real, DWORD stage) {
 
 static bool IsHidden(void* t) { return t && (t == s_hideTex[0] || t == s_hideTex[1] || t == s_hideTex[2]); }
 
+static void UpdateHiddenTextureState() {
+    s_texHidden = s_hudPhase && IsHidden(s_boundTex[0]);
+}
+
+struct SavedWrapperState {
+    void* boundTex[4];
+    DWORD gameMinFilter[16], setMinFilter[16];
+    bool stageDepth[16];
+};
+static SavedWrapperState s_savedWrapperState;
+
+static void CaptureSavedState(IDirect3DStateBlock9* saved) {
+    if (!saved) return;
+    memcpy(s_savedWrapperState.boundTex, s_boundTex, sizeof(s_savedWrapperState.boundTex));
+    memcpy(s_savedWrapperState.gameMinFilter, s_gameMinFilter, sizeof(s_savedWrapperState.gameMinFilter));
+    memcpy(s_savedWrapperState.setMinFilter, s_setMinFilter, sizeof(s_savedWrapperState.setMinFilter));
+    memcpy(s_savedWrapperState.stageDepth, s_stageDepth, sizeof(s_savedWrapperState.stageDepth));
+    saved->Capture();
+}
+
+static void ApplySavedState(IDirect3DStateBlock9* saved) {
+    if (!saved) return;
+    saved->Apply();
+    memcpy(s_boundTex, s_savedWrapperState.boundTex, sizeof(s_boundTex));
+    memcpy(s_gameMinFilter, s_savedWrapperState.gameMinFilter, sizeof(s_gameMinFilter));
+    memcpy(s_setMinFilter, s_savedWrapperState.setMinFilter, sizeof(s_setMinFilter));
+    memcpy(s_stageDepth, s_savedWrapperState.stageDepth, sizeof(s_stageDepth));
+    UpdateHiddenTextureState();
+}
+
+// These are borrowed pointers into game resources. None may survive a device Reset: the old
+// addresses can be reused by unrelated resources before the game has replaced every cache entry.
+static void ResetTextureCaches() {
+    s_depthTex.clear();
+    memset(s_boundTex, 0, sizeof(s_boundTex));
+    memset(s_hideTex, 0, sizeof(s_hideTex));
+    memset(s_gameMinFilter, 0, sizeof(s_gameMinFilter));
+    memset(s_setMinFilter, 0, sizeof(s_setMinFilter));
+    memset(s_stageDepth, 0, sizeof(s_stageDepth));
+    UpdateHiddenTextureState();
+    s_curIndices = nullptr;
+}
+
 void D3D_HideTextures(void* a, void* b, void* c) {
     s_hideTex[0] = a;
     s_hideTex[1] = b;
     s_hideTex[2] = c;
-    s_texHidden = false;
-    for (void* t : s_boundTex) s_texHidden = s_texHidden || IsHidden(t);
+    UpdateHiddenTextureState();
 }
 
 static IDirect3DTexture9* s_mirrorTex;        // the graded picture the mirrors show
@@ -133,8 +197,15 @@ static IDirect3DSurface9* s_mirrorSurf;
 static IDirect3DTexture9* s_mirrorRaw;        // the rear view copied as rendered
 static IDirect3DSurface9* s_mirrorRawSurf;
 static UINT s_mirrorW, s_mirrorH;
+static bool s_mirrorValid, s_mirrorRawValid;
 
 static void ReleaseDash();
+static void ResetMirrorRegistrations();
+static void ReleaseCustomDriver();
+static void ResetCustomDriverEye();
+static void EndHudPhase();
+static void RestoreHudState();
+static void ReleaseFence();
 
 // One reusable D3DSBT_ALL state block. Every place that changes device state for our own drawing
 // used to create a fresh one, which allocates the whole block and reads the device state back - and
@@ -158,6 +229,19 @@ static void ReleaseSavedState() {
 }
 
 static void ReleaseEyeTargets() {
+    // Reset/release normally End the phase first. Keep this safe for an eye-size rebuild too:
+    // no pointer or render-state override belonging to the old targets may outlive them.
+    if (s_hudPhase) EndHudPhase();
+    if (s_hudStateSaved) RestoreHudState();
+    s_hudPhase = false;
+    s_hudValid = false;
+    s_hudInEyes = 0;
+    s_skipPostPass = false;
+    if (s_backBuffer) s_backBuffer->Release();
+    s_backBuffer = nullptr;
+    if (s_frameRT) s_frameRT->Release();
+    if (s_frameDS) s_frameDS->Release();
+    s_frameRT = s_frameDS = nullptr;
     HudProbe_Release();
     for (int i = 0; i < 3; i++) {
         if (s_eyeSurf[i]) s_eyeSurf[i]->Release();
@@ -178,8 +262,10 @@ static void ReleaseEyeTargets() {
     s_mirrorSurf = s_mirrorRawSurf = nullptr;
     s_mirrorTex = s_mirrorRaw = nullptr;
     s_mirrorW = s_mirrorH = 0;
+    s_mirrorValid = s_mirrorRawValid = false;
     ReleaseDash();
     ReleaseSavedState();
+    ReleaseCustomDriver();
     s_eyeW = s_eyeH = 0;
     s_eyeOk = false;
 }
@@ -224,8 +310,6 @@ void D3D_CaptureEye(int eye) {
     bb->Release();
 }
 
-static IDirect3DSurface9* s_frameRT;
-static IDirect3DSurface9* s_frameDS;
 static unsigned s_frameSerial;    // bumped once a frame, for the work that is once a frame
                                   // whatever the number of eyes (the mirrors' grading, the mirrors'
                                   // shader log): the rear view is the same picture for both eyes.
@@ -338,24 +422,27 @@ static IDirect3DTexture9* MirrorTexture(IDirect3DSurface9* source) {
     // eye, and the second eye is shown the first eye's result.
     static unsigned gradedFrame;
     static IDirect3DSurface9* gradedSource;
-    if (s_mirrorTex && gradedFrame == s_frameSerial && gradedSource == source) return s_mirrorTex;
-    gradedFrame = s_frameSerial;
-    gradedSource = source;
+    if (!source) return nullptr;
+    if (s_mirrorValid && gradedFrame == s_frameSerial && gradedSource == source) return s_mirrorTex;
+    s_mirrorValid = false;
     D3DSURFACE_DESC d;
     if (FAILED(source->GetDesc(&d)) || d.Width == 0 || d.Height == 0) return nullptr;
-    if (!s_mirrorTex || d.Width != s_mirrorW || d.Height != s_mirrorH) {
+    if (!s_mirrorTex || !s_mirrorRaw || d.Width != s_mirrorW || d.Height != s_mirrorH) {
         for (IUnknown** p : {(IUnknown**)&s_mirrorSurf, (IUnknown**)&s_mirrorTex, (IUnknown**)&s_mirrorRawSurf, (IUnknown**)&s_mirrorRaw})
             if (*p) { (*p)->Release(); *p = nullptr; }
+        s_mirrorValid = s_mirrorRawValid = false;
+        s_mirrorW = s_mirrorH = 0;
         if (FAILED(s_dev->CreateTexture(d.Width, d.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
                                         &s_mirrorTex, nullptr)) ||
             FAILED(s_dev->CreateTexture(d.Width, d.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
-                                        &s_mirrorRaw, nullptr))) {
+                                        &s_mirrorRaw, nullptr)) ||
+            FAILED(s_mirrorTex->GetSurfaceLevel(0, &s_mirrorSurf)) ||
+            FAILED(s_mirrorRaw->GetSurfaceLevel(0, &s_mirrorRawSurf))) {
             Log("d3d9: mirror textures %ux%u could not be created", d.Width, d.Height);
-            if (s_mirrorTex) { s_mirrorTex->Release(); s_mirrorTex = nullptr; }
+            for (IUnknown** p : {(IUnknown**)&s_mirrorSurf, (IUnknown**)&s_mirrorTex, (IUnknown**)&s_mirrorRawSurf, (IUnknown**)&s_mirrorRaw})
+                if (*p) { (*p)->Release(); *p = nullptr; }
             return nullptr;
         }
-        s_mirrorTex->GetSurfaceLevel(0, &s_mirrorSurf);
-        s_mirrorRaw->GetSurfaceLevel(0, &s_mirrorRawSurf);
         s_mirrorW = d.Width;
         s_mirrorH = d.Height;
         Log("d3d9: rear view %ux%u (format %d, msaa %d) copied for the mirrors", d.Width, d.Height, d.Format, d.MultiSampleType);
@@ -363,78 +450,79 @@ static IDirect3DTexture9* MirrorTexture(IDirect3DSurface9* source) {
     HRESULT hr = s_dev->StretchRect(source, nullptr, s_mirrorRawSurf, nullptr, D3DTEXF_LINEAR);
     static bool warned;
     if (FAILED(hr)) {
+        s_mirrorRawValid = false;
         if (!warned) {
             warned = true;
             Log("d3d9: copying the rear view failed 0x%08lx", hr);
         }
         return nullptr;
     }
+    s_mirrorRawValid = true;
     IDirect3DPixelShader9* ps = Shader(s_gradeShader);
-    if (!ps) {
-        s_dev->StretchRect(s_mirrorRawSurf, nullptr, s_mirrorSurf, nullptr, D3DTEXF_NONE);
-        return s_mirrorTex;
-    }
     IDirect3DStateBlock9* saved = SavedStateBlock();
-    if (!saved) return s_mirrorTex;
-    saved->Capture();
-    IDirect3DSurface9 *rt = nullptr, *ds = nullptr;
-    s_dev->GetRenderTarget(0, &rt);
-    s_dev->GetDepthStencilSurface(&ds);
-    s_dev->SetRenderTarget(0, s_mirrorSurf);
-    s_dev->SetDepthStencilSurface(nullptr);
-    D3DVIEWPORT9 vp = {0, 0, s_mirrorW, s_mirrorH, 0.0f, 1.0f};
-    s_dev->SetViewport(&vp);
-    s_dev->SetVertexShader(nullptr);
-    s_dev->SetPixelShader(ps);
-    float k[4] = {g_cfg.mirrorContrast, g_cfg.mirrorBrightness, 0, 0};
-    s_dev->SetPixelShaderConstantF(0, k, 1);
-    s_dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
-    s_dev->SetTexture(0, s_mirrorRaw);
-    s_dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-    s_dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
-    s_dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
-    s_dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
-    s_dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
-    s_dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
-    s_dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-    s_dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-    s_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-    s_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
-    s_dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-    s_dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
-    s_dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-    s_dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
-    s_dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
-    s_dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
-    float w = (float)s_mirrorW, h = (float)s_mirrorH;
-    const float quad[4][6] = {{-0.5f, -0.5f, 0, 1, 0, 0}, {w - 0.5f, -0.5f, 0, 1, 1, 0},
-                              {w - 0.5f, h - 0.5f, 0, 1, 1, 1}, {-0.5f, h - 0.5f, 0, 1, 0, 1}};
-    s_dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, quad, sizeof(quad[0]));
-    saved->Apply();
-    s_dev->SetRenderTarget(0, rt);
-    s_dev->SetDepthStencilSurface(ds);
-    if (rt) rt->Release();
-    if (ds) ds->Release();
+    if (!ps || !saved) {
+        hr = s_dev->StretchRect(s_mirrorRawSurf, nullptr, s_mirrorSurf, nullptr, D3DTEXF_NONE);
+        if (FAILED(hr)) return nullptr;
+    } else {
+        CaptureSavedState(saved);
+        IDirect3DSurface9 *rt = nullptr, *ds = nullptr;
+        s_dev->GetRenderTarget(0, &rt);
+        s_dev->GetDepthStencilSurface(&ds);
+        hr = s_dev->SetRenderTarget(0, s_mirrorSurf);
+        if (SUCCEEDED(hr)) hr = s_dev->SetDepthStencilSurface(nullptr);
+        if (SUCCEEDED(hr)) {
+            D3DVIEWPORT9 vp = {0, 0, s_mirrorW, s_mirrorH, 0.0f, 1.0f};
+            s_dev->SetViewport(&vp);
+            s_dev->SetVertexShader(nullptr);
+            s_dev->SetPixelShader(ps);
+            float k[4] = {g_cfg.mirrorContrast, g_cfg.mirrorBrightness, 0, 0};
+            s_dev->SetPixelShaderConstantF(0, k, 1);
+            s_dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+            s_dev->SetTexture(0, s_mirrorRaw);
+            s_dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+            s_dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+            s_dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+            s_dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+            s_dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+            s_dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+            s_dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+            s_dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+            s_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            s_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+            s_dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+            s_dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+            s_dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            s_dev->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+            s_dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+            s_dev->SetRenderState(D3DRS_FOGENABLE, FALSE);
+            float w = (float)s_mirrorW, h = (float)s_mirrorH;
+            const float quad[4][6] = {{-0.5f, -0.5f, 0, 1, 0, 0}, {w - 0.5f, -0.5f, 0, 1, 1, 0},
+                                      {w - 0.5f, h - 0.5f, 0, 1, 1, 1}, {-0.5f, h - 0.5f, 0, 1, 0, 1}};
+            hr = s_dev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, quad, sizeof(quad[0]));
+        }
+        ApplySavedState(saved);
+        s_dev->SetRenderTarget(0, rt);
+        s_dev->SetDepthStencilSurface(ds);
+        if (rt) rt->Release();
+        if (ds) ds->Release();
+        if (FAILED(hr)) return nullptr;
+    }
+    s_mirrorValid = true;
+    gradedFrame = s_frameSerial;
+    gradedSource = source;
     return s_mirrorTex;
 }
 
 void* D3D_TextureOfSurface(void* surface) {
-    static void* lastSurface;
-    static void* lastTexture;
     if (!surface) return nullptr;
-    if (surface != lastSurface) {
-        lastSurface = surface;
-        lastTexture = nullptr;
-        IDirect3DTexture9* t = nullptr;
-        if (SUCCEEDED(((IDirect3DSurface9*)surface)->GetContainer(__uuidof(IDirect3DTexture9), (void**)&t)) && t) {
-            lastTexture = t;
-            t->Release();
-        }
-    }
-    return lastTexture;
+    IDirect3DTexture9* t = nullptr;
+    if (FAILED(((IDirect3DSurface9*)surface)->GetContainer(__uuidof(IDirect3DTexture9), (void**)&t)) || !t)
+        return nullptr;
+    // The caller only compares this borrowed pointer while it holds the surface. Caching it by
+    // address was unsafe: a destroyed surface's address can be reused by a different resource.
+    t->Release();
+    return t;
 }
-
-static void* s_curIndices;            // index buffer the game last set
 
 // --- the game's side mirror glass with the rear view ---------------------------------------------
 struct MirrorGlassPart {
@@ -503,11 +591,12 @@ void D3D_SetGlassCorners(void* indexBuffer, int firstIndex, const float uv[8]) {
 // Texture coordinates across the glass for the glass's own vertices (in the game's own vertex
 // buffer, once per buffer and base): u along the glass within the job's range, v top to bottom.
 struct SavedGlassUV { UINT offset; float uv[2]; };
-static void MapGlassVertices(MirrorGlassJob& j, INT base, std::vector<SavedGlassUV>& saved) {
-    if (j.parts.empty()) return;
+static bool MapGlassVertices(MirrorGlassJob& j, INT base, std::vector<SavedGlassUV>& saved) {
+    saved.clear();
+    if (j.parts.empty()) return false;
     IDirect3DVertexBuffer9* vb = nullptr;
     UINT offset = 0, stride = 0;
-    if (FAILED(s_dev->GetStreamSource(0, &vb, &offset, &stride)) || !vb) return;
+    if (FAILED(s_dev->GetStreamSource(0, &vb, &offset, &stride)) || !vb) return false;
     int posOfs = -1, uvOfs = -1;
     IDirect3DVertexDeclaration9* decl = nullptr;
     if (SUCCEEDED(s_dev->GetVertexDeclaration(&decl)) && decl) {
@@ -521,34 +610,54 @@ static void MapGlassVertices(MirrorGlassJob& j, INT base, std::vector<SavedGlass
             }
         decl->Release();
     }
-    if (posOfs < 0 || uvOfs < 0 || stride < 20) {
+    if (posOfs < 0 || uvOfs < 0 || stride < 20 ||
+        (UINT)posOfs + 3 * sizeof(float) > stride || (UINT)uvOfs + 2 * sizeof(float) > stride) {
         Log("d3d9: side mirror glass: unexpected vertex layout (position %d, uv %d, stride %u)", posOfs, uvOfs, stride);
         vb->Release();
-        return;
+        return false;
+    }
+    D3DVERTEXBUFFER_DESC desc = {};
+    if (FAILED(vb->GetDesc(&desc))) {
+        vb->Release();
+        return false;
+    }
+    size_t vertexCount = 0;
+    UINT firstVertex = ~0u, lastVertex = 0;
+    for (const MirrorGlassPart& part : j.parts) {
+        vertexCount += part.vertices.size();
+        for (uint16_t v : part.vertices) {
+            int64_t vertex = (int64_t)base + v;
+            if (vertex < 0 || (uint64_t)offset + ((uint64_t)vertex + 1) * stride > desc.Size) {
+                vb->Release();
+                return false;
+            }
+            UINT at = offset + (UINT)vertex * stride;
+            firstVertex = std::min(firstVertex, at);
+            lastVertex = std::max(lastVertex, at);
+        }
+    }
+    if (!vertexCount) {
+        vb->Release();
+        return false;
+    }
+    saved.reserve(saved.size() + vertexCount);
+    UINT lockAt = firstVertex, lockSize = lastVertex + stride - firstVertex;
+    uint8_t* buffer = nullptr;
+    if (FAILED(vb->Lock(lockAt, lockSize, (void**)&buffer, 0)) || !buffer) {
+        vb->Release();
+        return false;
     }
     size_t mappedVerts = 0;
     for (MirrorGlassPart& part : j.parts) {
         if (part.vertices.empty()) continue;
         mappedVerts += part.vertices.size();
-        uint16_t lo = 0xFFFF, hi = 0;
-        for (uint16_t v : part.vertices) {
-            lo = v < lo ? v : lo;
-            hi = v > hi ? v : hi;
-        }
-        UINT firstVertex = (UINT)(base + lo), count = (UINT)(hi - lo + 1);
-        uint8_t* p = nullptr;
-        if (FAILED(vb->Lock(offset + firstVertex * stride, count * stride, (void**)&p, 0)) || !p) {
-            Log("d3d9: side mirror glass: vertex buffer lock failed");
-            vb->Release();
-            return;
-        }
         const float* b = part.basis;
         float cu = b[0] * b[3] + b[1] * b[4] + b[2] * b[5], cv = b[0] * b[6] + b[1] * b[7] + b[2] * b[8];
         for (uint16_t v : part.vertices) {
-            UINT i = v - lo;
-            const float* pos = (const float*)(p + i * stride + posOfs);
-            float* uv = (float*)(p + i * stride + uvOfs);
-            SavedGlassUV old = {offset + (firstVertex + i) * stride + (UINT)uvOfs, {uv[0], uv[1]}};
+            UINT vertexOffset = offset + (UINT)(base + v) * stride;
+            const float* pos = (const float*)(buffer + vertexOffset - lockAt + posOfs);
+            float* uv = (float*)(buffer + vertexOffset - lockAt + uvOfs);
+            SavedGlassUV old = {vertexOffset + (UINT)uvOfs, {uv[0], uv[1]}};
             saved.push_back(old);
             float pu = pos[0] * b[3] + pos[1] * b[4] + pos[2] * b[5], pv = pos[0] * b[6] + pos[1] * b[7] + pos[2] * b[8];
             float s = b[9] > 0 ? (pu - (cu - b[9])) / (2 * b[9]) : 0.5f, t = b[10] > 0 ? ((cv + b[10]) - pv) / (2 * b[10]) : 0.5f;
@@ -557,11 +666,13 @@ static void MapGlassVertices(MirrorGlassJob& j, INT base, std::vector<SavedGlass
             uv[0] = b[11] + (b[12] - b[11]) * s;
             uv[1] = t;
         }
-        vb->Unlock();
     }
+    HRESULT hr = vb->Unlock();
     vb->Release();
+    if (FAILED(hr)) return false;
     static int logged;
     if (logged++ < 4) Log("d3d9: side mirror glass: %u vertices given the rear view's coordinates", (unsigned)mappedVerts);
+    return true;
 }
 
 // The body and mirror may share vertices. Restore their original texture coordinates after
@@ -571,12 +682,16 @@ static void RestoreGlassVertices(const std::vector<SavedGlassUV>& saved) {
     IDirect3DVertexBuffer9* vb = nullptr;
     UINT offset = 0, stride = 0;
     if (FAILED(s_dev->GetStreamSource(0, &vb, &offset, &stride)) || !vb) return;
-    for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
-        void* p = nullptr;
-        if (SUCCEEDED(vb->Lock(it->offset, sizeof(it->uv), &p, 0)) && p) {
-            memcpy(p, it->uv, sizeof(it->uv));
-            vb->Unlock();
-        }
+    UINT first = ~0u, last = 0;
+    for (const SavedGlassUV& uv : saved) {
+        first = std::min(first, uv.offset);
+        last = std::max(last, uv.offset + (UINT)sizeof(uv.uv));
+    }
+    void* p = nullptr;
+    if (SUCCEEDED(vb->Lock(first, last - first, &p, 0)) && p) {
+        for (auto it = saved.rbegin(); it != saved.rend(); ++it)
+            memcpy((uint8_t*)p + it->offset - first, it->uv, sizeof(it->uv));
+        vb->Unlock();
     }
     vb->Release();
 }
@@ -585,15 +700,18 @@ static void RestoreGlassVertices(const std::vector<SavedGlassUV>& saved) {
 // The glass's draw: its own texture (sampler 0, a 2D texture; the car shader's environment cube is
 // on sampler 1) is the rear view for this draw.
 static bool DrawMirrorGlassNative(IDirect3DDevice9Ex* real, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT verts,
-                                  UINT start, UINT count, HRESULT* hr) {
-    if (s_glassJobs.empty() || !s_mirrorTex) return false;
+                                  UINT start, UINT count, bool playerView, HRESULT* hr) {
+    if (!playerView || s_glassJobs.empty() || !s_mirrorValid || !s_mirrorTex) return false;
     auto jobs = s_glassJobsByIb.find(s_curIndices);
     if (jobs == s_glassJobsByIb.end()) return false;
     for (size_t i : jobs->second) {
         MirrorGlassJob& j = s_glassJobs[i];
         if (j.first != start) continue;
         std::vector<SavedGlassUV> saved;
-        MapGlassVertices(j, base, saved);
+        if (!MapGlassVertices(j, base, saved)) {
+            RestoreGlassVertices(saved);
+            return false;
+        }
         int stage = -1;
         IDirect3DBaseTexture9* t0 = nullptr;
         real->GetTexture(0, &t0);
@@ -621,7 +739,7 @@ static bool DrawMirrorGlassNative(IDirect3DDevice9Ex* real, D3DPRIMITIVETYPE typ
         IDirect3DBaseTexture9* orig = nullptr;
         real->GetTexture(stage, &orig);
         real->SetTexture(stage, s_mirrorTex);
-        bool player = stage == 0 && DrawingPlayerView();
+        bool player = stage == 0 && playerView;
         IDirect3DPixelShader9* map = player && j.haveCorners ? Shader(s_mirrorMapShader) : nullptr;
         IDirect3DPixelShader9* glass = map ? map : player ? Shader(s_glassShader) : nullptr;
         IDirect3DPixelShader9* oldPs = nullptr;
@@ -669,6 +787,13 @@ struct PendingMirror {
     bool drawn;
 };
 static std::vector<PendingMirror> s_pendingMirrors;
+
+static void ResetMirrorRegistrations() {
+    s_pendingMirrors.clear();
+    s_glassJobs.clear();
+    s_glassJobsByIb.clear();
+}
+
 static D3DMATRIX s_mirrorView, s_mirrorProj;
 static bool s_mirrorEye;
 
@@ -694,17 +819,20 @@ void D3D_AddMirror(void* indexBuffer, const float* verts, int vertexCount, const
 
 // Draws one mirror's glass into whatever the game is drawing to now, with its depth buffer.
 static void DrawMirrorGlass(const PendingMirror& m, bool depth) {
-    if (!s_mirrorTex) return;
+    if (!s_mirrorValid || !s_mirrorTex) return;
     IDirect3DStateBlock9* saved = SavedStateBlock();
     if (!saved) return;
-    saved->Capture();
+    CaptureSavedState(saved);
     SetPanelState(s_mirrorView, s_mirrorProj);
     s_dev->SetRenderState(D3DRS_ZENABLE, depth ? D3DZB_TRUE : D3DZB_FALSE);
     s_dev->SetRenderState(D3DRS_ZWRITEENABLE, depth ? TRUE : FALSE);
     // Pulled toward the camera in depth too, so the game's own glass under it never shows through.
     float bias = -0.00002f, slope = -1.0f;
-    s_dev->SetRenderState(D3DRS_DEPTHBIAS, *(DWORD*)&bias);
-    s_dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, *(DWORD*)&slope);
+    DWORD dwBias, dwSlope;
+    memcpy(&dwBias, &bias, sizeof(dwBias));
+    memcpy(&dwSlope, &slope, sizeof(dwSlope));
+    s_dev->SetRenderState(D3DRS_DEPTHBIAS, dwBias);
+    s_dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, dwSlope);
     BYTE k = 255;   // brightness and contrast are in the picture (MirrorTexture)
     s_dev->SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_ARGB(255, k, k, k));
     s_dev->SetTexture(0, s_mirrorTex);
@@ -727,7 +855,7 @@ static void DrawMirrorGlass(const PendingMirror& m, bool depth) {
         s_dev->SetRenderState(D3DRS_ZWRITEENABLE, depth ? TRUE : FALSE);
     }
     s_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, (UINT)(m.verts.size() / 15), m.verts.data(), 5 * sizeof(float));
-    saved->Apply();
+    ApplySavedState(saved);
 }
 
 // --- the steering wheel in front of the HUD -------------------------------------------------------
@@ -835,7 +963,7 @@ void D3D_EndWheelEye() {
         ds->Release();
         return;
     }
-    saved->Capture();
+    CaptureSavedState(saved);
     s_dev->GetRenderTarget(0, &rt);
     s_dev->GetDepthStencilSurface(&curDs);
     s_dev->SetRenderTarget(0, bb);
@@ -880,7 +1008,7 @@ void D3D_EndWheelEye() {
 
     s_dev->SetRenderTarget(0, rt);
     s_dev->SetDepthStencilSurface(curDs);
-    saved->Apply();
+    ApplySavedState(saved);
     if (rt) rt->Release();
     if (curDs) curDs->Release();
     bb->Release();
@@ -899,16 +1027,12 @@ void D3D_EndWheelEye() {
 // The car is also drawn into shadow maps, the environment map and the rear view: only the player
 // view's draw counts, the one into a target the size of the back buffer, with a depth buffer.
 static bool DrawingPlayerView() {
-    IDirect3DSurface9 *rt = nullptr, *ds = nullptr, *bb = nullptr;
-    bool ok = false;
-    if (SUCCEEDED(s_dev->GetRenderTarget(0, &rt)) && rt && SUCCEEDED(s_dev->GetDepthStencilSurface(&ds)) && ds &&
-        SUCCEEDED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
-        D3DSURFACE_DESC r, b;
-        ok = SUCCEEDED(rt->GetDesc(&r)) && SUCCEEDED(bb->GetDesc(&b)) && r.Width == b.Width && r.Height == b.Height;
-    }
+    if (!s_frameRT || !s_frameDS) return false;
+    IDirect3DSurface9 *rt = nullptr, *ds = nullptr;
+    bool ok = SUCCEEDED(s_dev->GetRenderTarget(0, &rt)) && rt == s_frameRT &&
+              SUCCEEDED(s_dev->GetDepthStencilSurface(&ds)) && ds == s_frameDS;
     if (rt) rt->Release();
     if (ds) ds->Release();
-    if (bb) bb->Release();
     return ok;
 }
 
@@ -964,6 +1088,8 @@ static const char* kDashPartName[DASH_EL_COUNT] = {"minimap", "cop radar (top mi
 static const int kAtlasW = 2048, kAtlasH = 1024, kCellW = 682, kCellH = 512, kProbe = 128;
 static IDirect3DTexture9* s_dashTex;
 static IDirect3DSurface9* s_dashSurf;
+static IDirect3DTexture9* s_dashStageTex;
+static IDirect3DSurface9* s_dashStageSurf;
 static IDirect3DSurface9* s_probeRT;           // the HUD, small
 static IDirect3DSurface9* s_probeMem;          // ... read back
 static struct DashBox { float x0, y0, x1, y1; double seen; bool ok; } s_dashBox[DASH_EL_COUNT];
@@ -1194,21 +1320,26 @@ static void ReleaseDash() {
     s_glassTex = nullptr;
     if (s_dashSurf) s_dashSurf->Release();
     if (s_dashTex) s_dashTex->Release();
+    if (s_dashStageSurf) s_dashStageSurf->Release();
+    if (s_dashStageTex) s_dashStageTex->Release();
     if (s_probeRT) s_probeRT->Release();
     if (s_probeMem) s_probeMem->Release();
-    s_dashSurf = s_probeRT = s_probeMem = nullptr;
-    s_dashTex = nullptr;
+    s_dashSurf = s_dashStageSurf = s_probeRT = s_probeMem = nullptr;
+    s_dashTex = s_dashStageTex = nullptr;
     if (s_dashEye.ds) s_dashEye.ds->Release();
     s_dashEye.ds = nullptr;
     for (DashEl& e : s_el) e.ok = false;
 }
 
 static bool EnsureDash() {
-    if (s_dashTex && s_probeRT && s_probeMem) return true;
+    if (s_dashTex && s_dashStageTex && s_probeRT && s_probeMem) return true;
     ReleaseDash();
     bool ok = SUCCEEDED(s_dev->CreateTexture(kAtlasW, kAtlasH, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
                                              &s_dashTex, nullptr)) &&
               SUCCEEDED(s_dashTex->GetSurfaceLevel(0, &s_dashSurf)) &&
+              SUCCEEDED(s_dev->CreateTexture(kAtlasW, kAtlasH, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+                                             &s_dashStageTex, nullptr)) &&
+              SUCCEEDED(s_dashStageTex->GetSurfaceLevel(0, &s_dashStageSurf)) &&
               SUCCEEDED(s_dev->CreateRenderTarget(kProbe, kProbe, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &s_probeRT, nullptr)) &&
               SUCCEEDED(s_dev->CreateOffscreenPlainSurface(kProbe, kProbe, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &s_probeMem, nullptr));
     if (!ok) {
@@ -1221,10 +1352,12 @@ static bool EnsureDash() {
         return false;
     }
     s_dev->ColorFill(s_dashSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
+    s_dev->ColorFill(s_dashStageSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
     return true;
 }
 
 void D3D_BeginDashEye(bool on, const float* view, const float* proj) {
+    ResetCustomDriverEye();
     bool menuOk = s_uiMenuOpen < 0.5f || g_cfg.dashAdjust > 0.5f;
     s_dashEye.on = on && menuOk;
     s_dashEye.added = s_dashEye.drawn = false;
@@ -1515,12 +1648,16 @@ void D3D_WarmUp() {
         dash ? "ready" : "unavailable", needed ? (glassTex ? "ready" : "unavailable") : "off", state ? "ready" : "failed");
 }
 
-static void DrawDash() {
+static void DrawDash(bool depthTest) {
     if (!EnsureDash()) return;
     IDirect3DStateBlock9* saved = SavedStateBlock();
     if (!saved) return;
-    saved->Capture();
+    CaptureSavedState(saved);
     SetPanelState(s_dashEye.view, s_dashEye.proj);
+    if (!depthTest) {
+        s_dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+        s_dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    }
     bool adjust = g_cfg.dashAdjust > 0.5f;
     int highlight = (int)lrintf(g_cfg.dashHighlight);
     float zoom = std::max(0.2f, g_cfg.dashZoom);
@@ -1580,12 +1717,13 @@ static void DrawDash() {
         float r = std::min(hw, hh) * 0.18f;
         float depth = std::max(0.0045f, g_cfg.dashGlassDepth);   // never behind the elements
         D3DSURFACE_DESC d;
-        if (g_cfg.dashReflect > 0.01f && s_mirrorTex && SUCCEEDED(s_mirrorTex->GetLevelDesc(0, &d)) && d.Height) {
+        if (g_cfg.dashReflect > 0.01f && s_mirrorRawValid && s_mirrorRaw &&
+            SUCCEEDED(s_mirrorRaw->GetLevelDesc(0, &d)) && d.Height) {
             EyePos(s_dashEye.view, s_reflEye);
             s_reflScale[0] = 1.4f;                                   // about 70 degrees across
             s_reflScale[1] = 1.4f * (float)d.Width / d.Height;
             BYTE a = (BYTE)(std::min(1.0f, g_cfg.dashReflect) * 255);
-            PanelRoundedRect(0, 0, hw, hh, r, depth - 0.0002f, D3DCOLOR_ARGB(a, 255, 255, 255), s_mirrorTex, ReflectionUv);
+            PanelRoundedRect(0, 0, hw, hh, r, depth - 0.0002f, D3DCOLOR_ARGB(a, 255, 255, 255), s_mirrorRaw, ReflectionUv);
         }
         IDirect3DTexture9* glass = g_cfg.dashGlass > 0.01f ? GlassTexture() : nullptr;
         if (glass) {
@@ -1593,7 +1731,7 @@ static void DrawDash() {
             PanelRoundedRect(0, 0, hw, hh, r, depth, D3DCOLOR_ARGB(a, 255, 255, 255), glass);
         }
     }
-    saved->Apply();
+    ApplySavedState(saved);
     s_dashThisFrame = true;
     static bool logged;
     if (!logged) {
@@ -1613,7 +1751,7 @@ void D3D_DrawOverlay(const float* xyz, int triangles, uint32_t argb) {
         bb->Release();
         return;
     }
-    saved->Capture();
+    CaptureSavedState(saved);
     IDirect3DSurface9* rt = nullptr;
     s_dev->GetRenderTarget(0, &rt);
     s_dev->SetRenderTarget(0, bb);
@@ -1624,30 +1762,40 @@ void D3D_DrawOverlay(const float* xyz, int triangles, uint32_t argb) {
     s_dev->SetFVF(D3DFVF_XYZ);
     s_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, (UINT)triangles, xyz, 3 * sizeof(float));
     s_dev->SetRenderTarget(0, rt);
-    saved->Apply();
+    ApplySavedState(saved);
     if (rt) rt->Release();
     bb->Release();
+}
+
+#include "custom_driver_render.h"
+static void ResetCustomDriverEye() {
+    s_customDriverIb = nullptr;
+    s_customDriverDrawn = false;
 }
 
 static void DrawColorTris(ColorTris& c) {
     IDirect3DStateBlock9* saved = SavedStateBlock();
     if (!saved) return;
-    saved->Capture();
+    CaptureSavedState(saved);
     SetPanelState(s_dashEye.view, s_dashEye.proj);
     SetColor(c.color);
     // Drawn over the game's own triangles: pulled toward the eye in depth too (decal bias), so the
     // two never fight.
     float bias = -0.00005f, slope = -1.0f;
-    s_dev->SetRenderState(D3DRS_DEPTHBIAS, *(DWORD*)&bias);
-    s_dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, *(DWORD*)&slope);
+    DWORD dwBias, dwSlope;
+    memcpy(&dwBias, &bias, sizeof(dwBias));
+    memcpy(&dwSlope, &slope, sizeof(dwSlope));
+    s_dev->SetRenderState(D3DRS_DEPTHBIAS, dwBias);
+    s_dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, dwSlope);
     s_dev->SetFVF(D3DFVF_XYZ);
     s_dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, (UINT)(c.xyz.size() / 9), c.xyz.data(), 3 * sizeof(float));
-    saved->Apply();
+    ApplySavedState(saved);
 }
 
 // After the first draw from the interior's index buffer in the player view, once per eye (its
 // picture is blended: drawn again it would grow more opaque); the same for coloured triangles.
 static void AfterModelDrawDash() {
+    DrawCustomDriver();
     if ((!s_colorEye || s_colorTris.empty()) && (!s_dashEye.on || !s_dashEye.added || s_dashEye.drawn)) return;
     auto colorJobs = s_colorTrisByIb.find(s_curIndices);
     if (s_colorEye && colorJobs != s_colorTrisByIb.end()) {
@@ -1671,6 +1819,11 @@ static void AfterModelDrawDash() {
     s_dev->GetDepthStencilSurface(&s_dashEye.ds);
 }
 
+static bool DashDepthMatches(const D3DSURFACE_DESC& b, const D3DSURFACE_DESC& d) {
+    return d.Width >= b.Width && d.Height >= b.Height &&
+           d.MultiSampleType == b.MultiSampleType && d.MultiSampleQuality == b.MultiSampleQuality;
+}
+
 // After the eye's scene, post-processing included (drawn mid-scene, the bloom made the boxes glow
 // and the motion blur smeared the scene into them): the panel into the finished eye, depth tested
 // against the scene's depth buffer noted with the interior's draw, so the wheel stays in front.
@@ -1679,30 +1832,49 @@ void D3D_EndDashEye() {
     s_dashEye.ds = nullptr;
     if (!ds) return;
     IDirect3DSurface9* bb = nullptr;
+    if (FAILED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) {
+        if (bb) bb->Release();
+        ds->Release();
+        return;
+    }
     D3DSURFACE_DESC b, d;
-    if (FAILED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb || FAILED(bb->GetDesc(&b)) || FAILED(ds->GetDesc(&d)) ||
-        d.Width < b.Width || d.Height < b.Height || d.MultiSampleType != b.MultiSampleType) {
+    bool depthOk = SUCCEEDED(bb->GetDesc(&b)) && SUCCEEDED(ds->GetDesc(&d)) && DashDepthMatches(b, d);
+    if (!depthOk) {
         static bool logged;
         if (!logged) {
             logged = true;
             Log("d3d9: in-car dashboard: the scene's depth buffer doesn't fit the back buffer, drawn without it");
         }
-        if (bb) bb->Release();
         ds->Release();
-        return;
+        ds = nullptr;
     }
     IDirect3DSurface9 *rt = nullptr, *curDs = nullptr;
-    s_dev->GetRenderTarget(0, &rt);
-    s_dev->GetDepthStencilSurface(&curDs);
-    s_dev->SetRenderTarget(0, bb);
-    s_dev->SetDepthStencilSurface(ds);
-    DrawDash();
-    s_dev->SetRenderTarget(0, rt);
-    s_dev->SetDepthStencilSurface(curDs);
+    HRESULT getRt = s_dev->GetRenderTarget(0, &rt);
+    HRESULT getDs = s_dev->GetDepthStencilSurface(&curDs);
+    HRESULT setRt = s_dev->SetRenderTarget(0, bb);
+    HRESULT setDs = SUCCEEDED(setRt) ? s_dev->SetDepthStencilSurface(ds) : E_FAIL;
+    if (SUCCEEDED(setRt)) {
+        if (depthOk && FAILED(setDs)) {
+            static bool logged;
+            if (!logged) {
+                logged = true;
+                Log("d3d9: in-car dashboard: scene depth could not be bound, drawn without it");
+            }
+        }
+        DrawDash(depthOk && SUCCEEDED(setDs));
+    } else {
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            Log("d3d9: in-car dashboard: back buffer could not be bound 0x%08lx", setRt);
+        }
+    }
+    if (SUCCEEDED(getRt)) s_dev->SetRenderTarget(0, rt);
+    if (SUCCEEDED(getDs)) s_dev->SetDepthStencilSurface(curDs);
     if (rt) rt->Release();
     if (curDs) curDs->Release();
     bb->Release();
-    ds->Release();
+    if (ds) ds->Release();
 }
 
 // Whether each element's crop (Config::dashCrop) has anything of the HUD in it now, from a small
@@ -1835,33 +2007,41 @@ static void ComposeDash() {
         return;
     }
     if (HudComponents_Ready()) {
-        s_dev->ColorFill(s_dashSurf,nullptr,0);
-        bool copied=true;
+        s_dev->ColorFill(s_dashStageSurf, nullptr, 0);
+        bool copied = true;
+        int copiedCount = 0;
         DashEl next[DASH_EL_COUNT] = {};
         // Full square cells retain the source artwork's proportions; each is placed by the part
         // of the HUD picture it covers (DrawDash), as that element's crop would be.
-        for (int i=0;i<DASH_EL_COUNT;i++) {
-            IDirect3DTexture9* tex=HudComponents_Texture(i);
+        for (int i = 0; i < DASH_EL_COUNT; i++) {
+            IDirect3DTexture9* tex = HudComponents_Texture(i);
             float hud[4];
-            if (!tex || !HudComponents_Coverage(i,hud)) continue;
-            IDirect3DSurface9* src=nullptr;
-            HRESULT hr=tex->GetSurfaceLevel(0,&src);
-            LONG x=(i%3)*kCellW,y=(i/3)*kCellH;
-            RECT dst={x,y,x+512,y+512};
-            if (SUCCEEDED(hr)) hr=s_dev->StretchRect(src,nullptr,s_dashSurf,&dst,D3DTEXF_NONE);
+            if (!tex || !HudComponents_Coverage(i, hud)) continue;
+            IDirect3DSurface9* src = nullptr;
+            HRESULT hr = tex->GetSurfaceLevel(0, &src);
+            LONG x = (i % 3) * kCellW, y = (i / 3) * kCellH;
+            RECT dst = {x, y, x + 512, y + 512};
+            if (SUCCEEDED(hr)) hr = s_dev->StretchRect(src, nullptr, s_dashStageSurf, &dst, D3DTEXF_NONE);
             if (src) src->Release();
             copied &= SUCCEEDED(hr);
-            next[i]={true,x/(float)kAtlasW,y/(float)kAtlasH,(x+512)/(float)kAtlasW,(y+512)/(float)kAtlasH,
-                     {hud[0],hud[1],hud[2],hud[3]}};
+            copiedCount++;
+            next[i] = {true, x/(float)kAtlasW, y/(float)kAtlasH, (x+512)/(float)kAtlasW, (y+512)/(float)kAtlasH,
+                       {hud[0], hud[1], hud[2], hud[3]}};
         }
-        if (copied && SUCCEEDED(s_dev->StretchRect(HudComponents_Remaining(),nullptr,s_eyeSurf[2],nullptr,D3DTEXF_NONE))) {
-            memcpy(s_el,next,sizeof(s_el)); AutoLayout(); return;
+        IDirect3DSurface9* remaining = HudComponents_Remaining();
+        if (copied && copiedCount && remaining && SUCCEEDED(s_dev->StretchRect(remaining, nullptr, s_eyeSurf[2], nullptr, D3DTEXF_NONE))) {
+            std::swap(s_dashTex, s_dashStageTex);
+            std::swap(s_dashSurf, s_dashStageSurf);
+            memcpy(s_el, next, sizeof(s_el));
+            AutoLayout();
+            return;
         }
     }
     ProbeHud();
-    s_dev->ColorFill(s_dashSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
+    s_dev->ColorFill(s_dashStageSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
+    DashEl next[DASH_EL_COUNT] = {};
+    int copiedCount = 0;
     for (int i = 0; i < DASH_EL_COUNT; i++) {
-        s_el[i].ok = false;
         if (!s_dashBox[i].ok) continue;
         RECT src = HudRect(s_dashBox[i]);
         float w = (float)(src.right - src.left), h = (float)(src.bottom - src.top);
@@ -1869,13 +2049,27 @@ static void ComposeDash() {
         float k = std::min(1.0f, std::min(kCellW / w, kCellH / h));
         LONG cx = (LONG)((i % 3) * kCellW), cy = (LONG)((i / 3) * kCellH);
         RECT dst = {cx, cy, cx + (LONG)(w * k), cy + (LONG)(h * k)};
-        if (FAILED(s_dev->StretchRect(s_eyeSurf[2], &src, s_dashSurf, &dst, D3DTEXF_LINEAR))) continue;
-        // Where a smaller element's crop reaches into this one, that part is the smaller element's
-        // only: cut out here. (The minimap's and the speedometer's crops reach into the pursuit info
-        // box; their pieces of it met in the middle of the display as a second, squashed copy.)
+        if (FAILED(s_dev->StretchRect(s_eyeSurf[2], &src, s_dashStageSurf, &dst, D3DTEXF_LINEAR))) return;
+        next[i] = {true, dst.left / (float)kAtlasW, dst.top / (float)kAtlasH, dst.right / (float)kAtlasW,
+                   dst.bottom / (float)kAtlasH,
+                   {LayoutX(i, src.left / (float)s_eyeW), src.top / (float)s_eyeH,
+                    LayoutX(i, src.right / (float)s_eyeW), src.bottom / (float)s_eyeH}};
+        copiedCount++;
+    }
+    if (!copiedCount) return;
+    // Where a smaller copied element's crop reaches into this one, that part is the smaller
+    // element's only: cut out here. Inactive or failed elements must never punch holes.
+    for (int i = 0; i < DASH_EL_COUNT; i++) {
+        if (!next[i].ok) continue;
+        RECT src = HudRect(s_dashBox[i]);
+        LONG cx = (LONG)((i % 3) * kCellW), cy = (LONG)((i / 3) * kCellH);
+        float w = (float)(src.right - src.left), h = (float)(src.bottom - src.top);
+        float k = std::min(1.0f, std::min(kCellW / w, kCellH / h));
+        RECT dst = {cx, cy, cx + (LONG)(w * k), cy + (LONG)(h * k)};
         const float* ci = PictureCrop(i);
         float areaI = (ci[2] - ci[0]) * (ci[3] - ci[1]);
         for (int j = 0; j < DASH_EL_COUNT; j++) {
+            if (!next[j].ok) continue;
             const float* cj = PictureCrop(j);
             float areaJ = (cj[2] - cj[0]) * (cj[3] - cj[1]);
             if (j == i || areaJ <= 0 || areaJ > areaI || (areaJ == areaI && j > i)) continue;
@@ -1890,16 +2084,20 @@ static void ComposeDash() {
                         dst.left + (LONG)ceilf((o.right - src.left) * k), dst.top + (LONG)ceilf((o.bottom - src.top) * k)};
             cut.right = std::min(cut.right, dst.right);
             cut.bottom = std::min(cut.bottom, dst.bottom);
-            if (cut.right > cut.left && cut.bottom > cut.top) s_dev->ColorFill(s_dashSurf, &cut, D3DCOLOR_ARGB(0, 0, 0, 0));
+            if (cut.right > cut.left && cut.bottom > cut.top) s_dev->ColorFill(s_dashStageSurf, &cut, D3DCOLOR_ARGB(0, 0, 0, 0));
         }
-        s_el[i] = {true, dst.left / (float)kAtlasW, dst.top / (float)kAtlasH, dst.right / (float)kAtlasW,
-                   dst.bottom / (float)kAtlasH,
-                   {LayoutX(i, src.left / (float)s_eyeW), src.top / (float)s_eyeH,
-                    LayoutX(i, src.right / (float)s_eyeW), src.bottom / (float)s_eyeH}};
     }
+    std::swap(s_dashTex, s_dashStageTex);
+    std::swap(s_dashSurf, s_dashStageSurf);
+    memcpy(s_el, next, sizeof(s_el));
     AutoLayout();
-    // The whole HUD off the headset's HUD layer: its parts, the messages too, are on the display.
-    s_dev->ColorFill(s_eyeSurf[2], nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
+    // Clear only the HUD regions successfully relocated to the display. A failed or unrecognized
+    // part stays on the floating HUD instead of being cut off.
+    for (int i = 0; i < DASH_EL_COUNT; i++)
+        if (next[i].ok) {
+            RECT r = HudRect(s_dashBox[i]);
+            s_dev->ColorFill(s_eyeSurf[2], &r, D3DCOLOR_ARGB(0, 0, 0, 0));
+        }
 }
 
 // The flat screen (no headset): the display was drawn with the interior as in an eye, but empty
@@ -1929,59 +2127,110 @@ static DWORD HudColorWrite(DWORD mask) {
                ? mask | D3DCOLORWRITEENABLE_ALPHA : mask;
 }
 
+static void HudAlphaAsCoverage(bool on);
+
+static bool SaveHudState() {
+    if (!s_dev) return false;
+    s_hudStateSaved = SUCCEEDED(s_dev->GetRenderState(D3DRS_COLORWRITEENABLE, &s_hudColorWrite)) &&
+                      SUCCEEDED(s_dev->GetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, &s_hudSeparateAlpha)) &&
+                      SUCCEEDED(s_dev->GetRenderState(D3DRS_BLENDOPALPHA, &s_hudBlendOpAlpha)) &&
+                      SUCCEEDED(s_dev->GetRenderState(D3DRS_SRCBLENDALPHA, &s_hudSrcBlendAlpha)) &&
+                      SUCCEEDED(s_dev->GetRenderState(D3DRS_DESTBLENDALPHA, &s_hudDestBlendAlpha));
+    return s_hudStateSaved;
+}
+
+static void RestoreHudState() {
+    if (!s_hudStateSaved) return;
+    if (s_dev) {
+        HudAlphaAsCoverage(false);
+        s_dev->SetRenderState(D3DRS_COLORWRITEENABLE, s_hudColorWrite);
+    }
+    s_hudStateSaved = false;
+}
+
 // The HUD layer starts transparent (0, 0, 0, 0), so the game's src-alpha blend leaves its colour
 // premultiplied (c * a); its alpha, blended the same way, came out as a * a, and every place that
 // then blended the layer by that alpha again showed a half-transparent part (the cop radar's glow)
 // at about an eighth of its strength. Alpha is accumulated as coverage instead (a + dst * (1 - a)),
 // and the layer is blended premultiplied everywhere it is used (ONE, INVSRCALPHA).
 static void HudAlphaAsCoverage(bool on) {
-    s_dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, on);
-    if (!on) return;
-    s_dev->SetRenderState(D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
-    s_dev->SetRenderState(D3DRS_SRCBLENDALPHA, D3DBLEND_ONE);
-    s_dev->SetRenderState(D3DRS_DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
+    if (!s_dev) return;
+    s_dev->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, on ? TRUE : s_hudSeparateAlpha);
+    s_dev->SetRenderState(D3DRS_BLENDOPALPHA, on ? D3DBLENDOP_ADD : s_hudBlendOpAlpha);
+    s_dev->SetRenderState(D3DRS_SRCBLENDALPHA, on ? D3DBLEND_ONE : s_hudSrcBlendAlpha);
+    s_dev->SetRenderState(D3DRS_DESTBLENDALPHA, on ? D3DBLEND_INVSRCALPHA : s_hudDestBlendAlpha);
 }
 
 // After the last eye's scene render: keep the scene, then point everything the game
 // draws next (HUD, frontend) at a transparent render target.
 void D3D_BeginHudPhase() {
     D3D_CaptureEye(1);
+    s_hudValid = false;   // never submit the previous frame's HUD if this phase cannot start
     if (!s_dev || !s_hudRT || s_hudPhase) return;
-    if (FAILED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &s_backBuffer))) return;
+    IDirect3DSurface9* bb = nullptr;
+    if (FAILED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) return;
     D3DVIEWPORT9 vp;
-    s_dev->GetViewport(&vp);
     IDirect3DSurface9* cur = nullptr;
-    s_dev->GetRenderTarget(0, &cur);
-    s_dev->SetRenderTarget(0, s_hudRT);
-    s_dev->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(0, 0, 0, 0), 1.0f, 0);
-    s_dev->SetRenderTarget(0, cur == s_backBuffer ? s_hudRT : cur);
+    auto cancel = [&]() {
+        RestoreHudState();
+        if (cur) cur->Release();
+        if (bb) bb->Release();
+    };
+    if (FAILED(s_dev->GetViewport(&vp)) || FAILED(s_dev->GetRenderTarget(0, &cur)) || !SaveHudState()) {
+        cancel();
+        return;
+    }
+    HRESULT hr = s_dev->SetRenderTarget(0, s_hudRT);
+    if (SUCCEEDED(hr)) hr = s_dev->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(0, 0, 0, 0), 1.0f, 0);
+    if (SUCCEEDED(hr)) hr = s_dev->SetRenderTarget(0, cur == bb ? s_hudRT : cur);
+    if (FAILED(hr)) {
+        s_dev->SetRenderTarget(0, cur);
+        cancel();
+        return;
+    }
     if (cur) cur->Release();
     s_dev->SetViewport(&vp);
-    DWORD mask;
-    if (SUCCEEDED(s_dev->GetRenderState(D3DRS_COLORWRITEENABLE, &mask))) s_dev->SetRenderState(D3DRS_COLORWRITEENABLE, HudColorWrite(mask));
+    s_dev->SetRenderState(D3DRS_COLORWRITEENABLE, HudColorWrite(s_hudColorWrite));
     HudAlphaAsCoverage(true);
+    s_backBuffer = bb;
     s_hudPhase = true;
+    UpdateHiddenTextureState();
     HudProbe_Begin(s_dev, s_hudRT, s_eyeW, s_eyeH, s_dashThisFrame && s_uiMenuOpen<0.5f);
 }
 
 static void EndHudPhase() {
+    s_hudValid = false;
     if (s_frameRT) s_frameRT->Release();
     if (s_frameDS) s_frameDS->Release();
     s_frameRT = s_frameDS = nullptr;
     s_skipPostPass = false;
-    if (!s_hudPhase) return;
+    if (!s_hudPhase) {
+        RestoreHudState();
+        if (s_backBuffer) s_backBuffer->Release();
+        s_backBuffer = nullptr;
+        return;
+    }
+    if (!s_dev) {
+        s_hudPhase = false;
+        RestoreHudState();
+        if (s_backBuffer) s_backBuffer->Release();
+        s_backBuffer = nullptr;
+        return;
+    }
     HudProbe_End(s_dev);
     s_hudPhase = false;
-    HudAlphaAsCoverage(false);
+    UpdateHiddenTextureState();
+    RestoreHudState();
     IDirect3DSurface9* cur = nullptr;
     s_dev->GetRenderTarget(0, &cur);
-    if (cur == s_hudRT) s_dev->SetRenderTarget(0, s_backBuffer);
+    if (cur == s_hudRT && s_backBuffer) s_dev->SetRenderTarget(0, s_backBuffer);
     if (cur) cur->Release();
-    s_hudValid = s_eyeSurf[2] && SUCCEEDED(s_dev->StretchRect(s_hudRT, nullptr, s_eyeSurf[2], nullptr, D3DTEXF_NONE));
+    if (s_hudRT && s_eyeSurf[2])
+        s_hudValid = SUCCEEDED(s_dev->StretchRect(s_hudRT, nullptr, s_eyeSurf[2], nullptr, D3DTEXF_NONE));
     ComposeDash();
     if (s_hudValid && s_hudInEyes < 2 && Spectator_Mode() == SpectatorMode::Eye)
         Spectator_BlendFullscreen(s_dev, s_eyeTex[2], s_eyeW, s_eyeH, nullptr, true);
-    s_backBuffer->Release();
+    if (s_backBuffer) s_backBuffer->Release();
     s_backBuffer = nullptr;
 }
 
@@ -1993,6 +2242,9 @@ static struct {
     double gameSum, gameMax, worstGame;        // the frame's time outside the measured slots
     double frameMax, worstFrame, last, since;
     int frames;
+    int budgetFrames, overBudget, missedRefresh;
+    double budgetSpan, budgetMax;
+    double budgetPhases[PROF_COUNT];
 } s_prof;
 static double s_profLastAvg;                   // the previous window's average frame
 static double s_profLastHitch;                 // when the last hitch was logged
@@ -2111,6 +2363,17 @@ static void ProfFrame() {
     if (s_prof.last > 0) {
         double frame = now - s_prof.last;
         s_prof.frames++;
+        // Count only stereo frames. A 0.5 ms tolerance separates scheduler jitter from budget overruns.
+        float hz = Xr_DisplayHz();
+        if (Game_StereoThisFrame() && hz >= 30 && hz <= 500) {
+            double budget = 1.0 / hz;
+            s_prof.budgetFrames++;
+            s_prof.budgetSpan += frame;
+            s_prof.budgetMax = std::max(s_prof.budgetMax, frame);
+            for (int i = 0; i < PROF_COUNT; i++) s_prof.budgetPhases[i] += s_prof.frame[i];
+            if (frame > budget + 0.0005) s_prof.overBudget++;
+            if (frame > budget * 1.5) s_prof.missedRefresh++;
+        }
         double known = 0;
         for (int i = 0; i < PROF_COUNT; i++) known += s_prof.frame[i];
         double game = frame - known;
@@ -2143,6 +2406,19 @@ static void ProfFrame() {
     s_prof.last = now;
     double span = now - s_prof.since;
     if (span < 5.0 || s_prof.frames == 0) return;
+    if (s_prof.budgetFrames && s_prof.budgetSpan > 0) {
+        double n = (double)s_prof.budgetFrames;
+        Log("perf: stereo %.1f fps, target %.1f Hz; %d frames, budget overruns %d (%.1f%%), "
+            "longer than 1.5 refresh periods %d (%.1f%%); max %.1f ms; "
+            "phase averages wait %.2f eyes %.2f GPUwait %.2f update %.2f ms",
+            n / s_prof.budgetSpan, Xr_DisplayHz(), s_prof.budgetFrames,
+            s_prof.overBudget, 100.0 * s_prof.overBudget / n,
+            s_prof.missedRefresh, 100.0 * s_prof.missedRefresh / n, s_prof.budgetMax * 1000.0,
+            s_prof.budgetPhases[PROF_WAITFRAME] * 1000.0 / n,
+            s_prof.budgetPhases[PROF_EYES] * 1000.0 / n,
+            s_prof.budgetPhases[PROF_GPUWAIT] * 1000.0 / n,
+            s_prof.budgetPhases[PROF_UPDATE] * 1000.0 / n);
+    }
     if (g_cfg.logPasses) {
         s_passTallyN = 0;
         s_passColor = s_passDepth = -1;
@@ -2156,19 +2432,50 @@ static void ProfFrame() {
     s_prof.since = now;
 }
 
+static void ReleaseFence() {
+    if (s_fence) s_fence->Release();
+    s_fence = nullptr;
+}
+
+static bool FailGpuWait(HRESULT hr, const char* stage) {
+    if (hr != s_lastFenceFailure) Log("d3d9: GPU wait %s failed: 0x%08lx; frame not submitted", stage, hr);
+    s_lastFenceFailure = hr;
+    ReleaseFence();
+    return false;
+}
+
 // D3D9Ex has no keyed mutex, so wait for the GPU before D3D11 reads the shared textures.
 // It spun on the fence at full speed: on a busy CPU that starved the game's other threads and the
 // runtime's (SteamVR, Link) right before the hand-off. It spins for the first 1.5 ms (the usual
 // wait is ~0.5 ms), then gives its core to any other ready thread between checks (SwitchToThread
 // returns at once when none is waiting, so the hand-off is not delayed).
-static void WaitForGpu() {
-    if (!s_fence && FAILED(s_dev->CreateQuery(D3DQUERYTYPE_EVENT, &s_fence))) return;
-    s_fence->Issue(D3DISSUE_END);
+static bool WaitForGpu(IDirect3DDevice9* dev) {
+    if (!dev) return false;
+    if (!s_fence) {
+        HRESULT hr = dev->CreateQuery(D3DQUERYTYPE_EVENT, &s_fence);
+        if (FAILED(hr) || !s_fence) return FailGpuWait(FAILED(hr) ? hr : E_FAIL, "query creation");
+    }
+    HRESULT hr = s_fence->Issue(D3DISSUE_END);
+    if (FAILED(hr)) return FailGpuWait(hr, "Issue");
     double start = D3D_ProfNow();
-    while (s_fence->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {
+    for (;;) {
+        hr = s_fence->GetData(nullptr, 0, D3DGETDATA_FLUSH);
+        if (hr == S_OK) {
+            s_lastFenceFailure = S_OK;
+            return true;
+        }
+        if (hr != S_FALSE) return FailGpuWait(hr, "GetData");
         if (D3D_ProfNow() - start < 0.0015) YieldProcessor();
         else SwitchToThread();
     }
+}
+
+static void ReleaseDeviceResources(bool deviceRelease) {
+    ReleaseFence();
+    Trace_Reset();
+    if (deviceRelease) Spectator_Release();
+    else Spectator_Reset();
+    ResetTextureCaches();
 }
 
 // The render thread (the game's, which runs the eyes and the hand-off) registered with Windows'
@@ -2523,13 +2830,16 @@ static void OnPresent() {
             }
             double t0 = D3D_ProfNow();
             Trace_BeforeGpuWait();
-            WaitForGpu();
-            Trace_AfterGpuWait();
+            bool gpuReady = WaitForGpu(s_dev);
+            Trace_AfterGpuWait(gpuReady);
             double t1 = D3D_ProfNow();
             float tx, ty;
             Game_RenderedFov(&tx, &ty);
             // With the steering wheel in front of the HUD, the HUD is already in both eyes.
-            Xr_EndFrame(LayerMode::Stereo, tx, ty, s_hudValid && s_hudInEyes < 2);
+            // A failed fence means D3D11 must not read the shared textures. End the XR frame
+            // without layers rather than submitting an unsynchronised image.
+            Xr_EndFrame(gpuReady ? LayerMode::Stereo : LayerMode::None, tx, ty,
+                        gpuReady && s_hudValid && s_hudInEyes < 2);
             D3D_ProfAdd(PROF_GPUWAIT, t1 - t0);
             D3D_ProfAdd(PROF_SUBMIT, D3D_ProfNow() - t1);
         } else if (Xr_BeginFrame()) {
@@ -2539,8 +2849,8 @@ static void OnPresent() {
             if (!broadcast) DrawOverlayOnBackBuffer();
             D3D_CaptureEye(0);
             drawSpectator(overlay?s_modOverlayTex:nullptr);
-            WaitForGpu();
-            Xr_EndFrame(LayerMode::Screen, 0, 0, false);
+            bool gpuReady = WaitForGpu(s_dev);
+            Xr_EndFrame(gpuReady ? LayerMode::Screen : LayerMode::None, 0, 0, false);
         } else {
             DrawOverlayOnBackBuffer();
             Xr_EndFrame(LayerMode::None, 0, 0, false);
@@ -2591,9 +2901,10 @@ public:
         ULONG r = --refs;
         if (r == 0) {
             Log("d3d9: device released");
+            EndHudPhase();
             ReleaseEyeTargets();
-            if (s_fence) s_fence->Release();
-            s_fence = nullptr;
+            ResetMirrorRegistrations();
+            ReleaseDeviceResources(true);
             real->Release();
             s_dev = nullptr;
             delete this;
@@ -2604,6 +2915,8 @@ public:
     HRESULT STDMETHODCALLTYPE Reset(D3DPRESENT_PARAMETERS* pp) override {
         EndHudPhase();
         ReleaseEyeTargets();
+        ResetMirrorRegistrations();
+        ReleaseDeviceResources(false);
         AdjustPresentParams(pp);
         HRESULT hr = real->Reset(pp);
         Log("d3d9: Reset -> 0x%08lx", hr);
@@ -2689,7 +3002,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE SetTexture(DWORD stage, IDirect3DBaseTexture9* tex) override {
         if (stage < 16) {
-            bool depth = tex && !s_depthTex.empty() && std::find(s_depthTex.begin(), s_depthTex.end(), (void*)tex) != s_depthTex.end();
+            bool depth = IsDepthTexture(tex);
             if (depth != s_stageDepth[stage]) {
                 s_stageDepth[stage] = depth;
                 ApplyMinFilter(real, stage);
@@ -2697,15 +3010,14 @@ public:
         }
         if (stage < 4) {
             s_boundTex[stage] = tex;
-            s_texHidden = false;
-            for (void* t : s_boundTex) s_texHidden = s_texHidden || IsHidden(t);
+            UpdateHiddenTextureState();
         }
         return real->SetTexture(stage, tex);
     }
     HRESULT STDMETHODCALLTYPE DrawPrimitive(D3DPRIMITIVETYPE type, UINT start, UINT count) override {
         if (s_dropDraws || s_skipPostPass || s_texHidden) return D3D_OK;
         CountEyeDrawCall();
-        if (g_cfg.hudProbe || g_cfg.dashRenderer > 0.5f) HudProbe_OtherDraw(real);
+        if (g_cfg.hudProbe || (g_cfg.dashRenderer > 0.5f && s_dashEye.on)) HudProbe_OtherDraw(real);
         return real->DrawPrimitive(type, start, count);
     }
     HRESULT STDMETHODCALLTYPE SetIndices(IDirect3DIndexBuffer9* ib) override {
@@ -2716,13 +3028,18 @@ public:
                                                    UINT count) override {
         if (s_dropDraws || s_skipPostPass || s_texHidden) return D3D_OK;
         CountEyeDrawCall();
-        if (g_cfg.hudProbe || g_cfg.dashRenderer > 0.5f) HudProbe_OtherDraw(real);
-        bool mirrorJobs = s_mirrorEye && (!s_pendingMirrors.empty() || (!s_glassJobs.empty() && s_mirrorTex));
+        bool probe = g_cfg.hudProbe || (g_cfg.dashRenderer > 0.5f && s_dashEye.on);
+        if (probe) HudProbe_OtherDraw(real);
+        bool mirrorCandidates = s_mirrorEye && s_mirrorValid &&
+                                (!s_pendingMirrors.empty() || !s_glassJobs.empty());
+        bool playerView = mirrorCandidates && DrawingPlayerView();
+        bool mirrorJobs = mirrorCandidates && playerView;
         bool wheelJobs = s_wheelEye.active && !s_wheelDraws.empty();
-        bool dashJobs = (s_colorEye && !s_colorTris.empty()) || (s_dashEye.on && s_dashEye.added && !s_dashEye.drawn);
+        bool dashJobs = (s_colorEye && (!s_colorTris.empty() || (s_customDriverIb && !s_customDriverDrawn))) ||
+                        (s_dashEye.on && s_dashEye.added && !s_dashEye.drawn);
         if (!mirrorJobs && !wheelJobs && !dashJobs) return real->DrawIndexedPrimitive(type, base, minIndex, verts, start, count);
         HRESULT hr;
-        if (!DrawMirrorGlassNative(real, type, base, minIndex, verts, start, count, &hr) &&
+        if (!DrawMirrorGlassNative(real, type, base, minIndex, verts, start, count, playerView, &hr) &&
             !DrawWheelMarked(real, type, base, minIndex, verts, start, count, &hr))
             hr = real->DrawIndexedPrimitive(type, base, minIndex, verts, start, count);
         AfterModelDraw();
@@ -2733,7 +3050,7 @@ public:
         if (s_dropDraws || s_skipPostPass || s_texHidden) return D3D_OK;
         CountEyeDrawCall();
         HRESULT hr = real->DrawPrimitiveUP(type, count, data, stride);
-        if ((g_cfg.hudProbe || g_cfg.dashRenderer > 0.5f) && SUCCEEDED(hr)) HudProbe_Draw(real, type, count, data, stride);
+        if ((g_cfg.hudProbe || (g_cfg.dashRenderer > 0.5f && s_dashEye.on)) && SUCCEEDED(hr)) HudProbe_Draw(real, type, count, data, stride);
         return hr;
     }
     HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE type, UINT minIndex, UINT verts, UINT count,
@@ -2741,7 +3058,7 @@ public:
                                                      UINT stride) override {
         if (s_dropDraws || s_skipPostPass || s_texHidden) return D3D_OK;
         CountEyeDrawCall();
-        if (g_cfg.hudProbe || g_cfg.dashRenderer > 0.5f) HudProbe_OtherDraw(real);
+        if (g_cfg.hudProbe || (g_cfg.dashRenderer > 0.5f && s_dashEye.on)) HudProbe_OtherDraw(real);
         return real->DrawIndexedPrimitiveUP(type, minIndex, verts, count, indices, fmt, data, stride);
     }
 
@@ -2765,11 +3082,16 @@ public:
             Log("d3d9: dynamic texture %ux%u fmt=%d failed 0x%08lx, retrying static", w, h, fmt, hr);
             hr = real->CreateTexture(w, h, levels, usage, fmt, p, tex, shared);
         }
-        // Depth textures (the shadow map) keep their linear filter (see ApplyMinFilter).
-        if (SUCCEEDED(hr) && tex && *tex && ((usage & D3DUSAGE_DEPTHSTENCIL) || IsDepthFormat(fmt))) {
-            if (s_depthTex.size() > 64) s_depthTex.erase(s_depthTex.begin());
-            s_depthTex.push_back(*tex);
-            Log("d3d9: depth texture %ux%u fmt=%d: no anisotropic filtering on it", w, h, (int)fmt);
+        if (SUCCEEDED(hr) && tex && *tex) {
+            ForgetDepthTexture(*tex);
+            // Depth textures (the shadow map) keep their linear filter (see ApplyMinFilter).
+            if ((usage & D3DUSAGE_DEPTHSTENCIL) || IsDepthFormat(fmt)) {
+                if (std::find(s_depthTex.begin(), s_depthTex.end(), (void*)*tex) == s_depthTex.end()) {
+                    if (s_depthTex.size() >= 64) s_depthTex.erase(s_depthTex.begin());
+                    s_depthTex.push_back(*tex);
+                }
+                Log("d3d9: depth texture %ux%u fmt=%d: no anisotropic filtering on it", w, h, (int)fmt);
+            }
         }
         return hr;
     }
@@ -2777,13 +3099,17 @@ public:
     HRESULT STDMETHODCALLTYPE CreateVolumeTexture(UINT w, UINT h, UINT d, UINT levels, DWORD usage, D3DFORMAT fmt, D3DPOOL pool,
                                                   IDirect3DVolumeTexture9** tex, HANDLE* shared) override {
         ConvertPool(pool, usage, true);
-        return real->CreateVolumeTexture(w, h, d, levels, usage, fmt, pool, tex, shared);
+        HRESULT hr = real->CreateVolumeTexture(w, h, d, levels, usage, fmt, pool, tex, shared);
+        if (SUCCEEDED(hr) && tex && *tex) ForgetDepthTexture(*tex);
+        return hr;
     }
 
     HRESULT STDMETHODCALLTYPE CreateCubeTexture(UINT edge, UINT levels, DWORD usage, D3DFORMAT fmt, D3DPOOL pool,
                                                 IDirect3DCubeTexture9** tex, HANDLE* shared) override {
         ConvertPool(pool, usage, true);
-        return real->CreateCubeTexture(edge, levels, usage, fmt, pool, tex, shared);
+        HRESULT hr = real->CreateCubeTexture(edge, levels, usage, fmt, pool, tex, shared);
+        if (SUCCEEDED(hr) && tex && *tex) ForgetDepthTexture(*tex);
+        return hr;
     }
 
     HRESULT STDMETHODCALLTYPE CreateVertexBuffer(UINT len, DWORD usage, DWORD fvf, D3DPOOL pool, IDirect3DVertexBuffer9** vb,
@@ -2963,7 +3289,14 @@ float* __cdecl Proxy_NfsmwVr_Setting(const char* name) {
     if (!strcmp(name, "ScreenDistance")) return &g_cfg.screenDistance;
     if (!strcmp(name, "NearZ")) return &g_cfg.nearZ;
     if (!strcmp(name, "SteeringWheelAngle")) return &g_steeringWheelAngle;
+    if (!strcmp(name, "CockpitHandbrake")) return &g_cockpitHandbrake;
+    if (!strcmp(name, "CockpitShiftUp")) return &g_cockpitShiftUp;
+    if (!strcmp(name, "CockpitShiftDown")) return &g_cockpitShiftDown;
     if (!strcmp(name, "HideArms")) return &g_cfg.hideArms;
+    if (!strcmp(name, "CinematicCameras")) return &g_cfg.cinematicCameras;
+    if (!strcmp(name, "ShowCustomDriverModel")) return &g_cfg.showCustomDriverModel;
+    if (!strcmp(name, "AnimatedDriverSpread")) return &g_cfg.animatedDriverSpread;
+    if (!strcmp(name, "AnimatedDriverSave")) return &g_cfg.animatedDriverSave;
     if (!strcmp(name, "WheelOverHud")) return &g_cfg.wheelOverHud;
     if (!strcmp(name, "HudPerCar")) return &g_cfg.hudPerCar;
     if (!strcmp(name, "Dash")) return &g_cfg.dash;
@@ -3049,20 +3382,55 @@ int __cdecl Proxy_NfsmwVr_Recenter() {
 
 } // extern "C"
 
+static HANDLE s_crashLog = INVALID_HANDLE_VALUE;
+static volatile LONG s_crashLogging;
+
+static void InitCrashLog() {
+    char path[MAX_PATH];
+    int n = snprintf(path, sizeof(path), "%snfsmw_vr_crash.log", GameDir());
+    if (n < 0 || n >= (int)sizeof(path)) return;
+    s_crashLog = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+static void CrashText(char*& p, const char* text) {
+    while (*text) *p++ = *text++;
+}
+
+static void CrashHex(char*& p, DWORD value) {
+    static constexpr char hex[] = "0123456789abcdef";
+    *p++ = '0'; *p++ = 'x';
+    for (int shift = 28; shift >= 0; shift -= 4) *p++ = hex[(value >> shift) & 15];
+}
+
 static LONG CALLBACK CrashLogger(EXCEPTION_POINTERS* ep) {
-    DWORD code = ep->ExceptionRecord->ExceptionCode;
-    if (code != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
-    CONTEXT* c = ep->ContextRecord;
-    Log("CRASH at %08lx: eax=%08lx ebx=%08lx ecx=%08lx edx=%08lx esi=%08lx edi=%08lx esp=%08lx ebp=%08lx", c->Eip, c->Eax,
-        c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Esp, c->Ebp);
-    DWORD* sp = (DWORD*)c->Esp;
-    Log("  stack: %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx %08lx", sp[0], sp[1], sp[2], sp[3], sp[4],
-        sp[5], sp[6], sp[7], sp[8], sp[9], sp[10], sp[11]);
-    void* game = *(void**)0x982bdc;
-    if (game) {
-        void** vt = *(void***)game;
-        Log("  game device %p vt=%p, real device %p", game, vt, s_dev);
-    }
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+    const EXCEPTION_RECORD* record = ep->ExceptionRecord;
+    if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    // A fault while reporting a fault must recurse into neither the logger nor another reporter.
+    if (InterlockedCompareExchange(&s_crashLogging, 1, 0) != 0) return EXCEPTION_CONTINUE_SEARCH;
+
+    // Only OS-supplied exception data is touched. In particular, do not walk the stack, dereference
+    // game globals/vtables, enter the CRT, or take the normal logger's critical section here. The
+    // external crash helper captures the full context and minidump after this handler returns.
+    char line[192];
+    char* p = line;
+    CrashText(p, "CRASH access violation code=");
+    CrashHex(p, record->ExceptionCode);
+    CrashText(p, " at=");
+    CrashHex(p, ep->ContextRecord->Eip);
+    CrashText(p, " access=");
+    CrashText(p, record->NumberParameters >= 2 && record->ExceptionInformation[0] == 0 ? "read" :
+                 record->NumberParameters >= 2 && record->ExceptionInformation[0] == 1 ? "write" : "unknown");
+    CrashText(p, " address=");
+    CrashHex(p, record->NumberParameters >= 2 ? (DWORD)record->ExceptionInformation[1] : 0);
+    *p++ = '\r'; *p++ = '\n';
+    DWORD size = (DWORD)(p - line), written = 0;
+    if (s_crashLog != INVALID_HANDLE_VALUE)
+        WriteFile(s_crashLog, line, size, &written, nullptr);
+    *p = '\0';
+    OutputDebugStringA(line);
+    InterlockedExchange(&s_crashLogging, 0);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -3140,6 +3508,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         if (g_cfg.enabled) {
             if (Game_InstallHooks()) {
                 s_active = true;
+                InitCrashLog();
                 AddVectoredExceptionHandler(0, CrashLogger);
                 Cockpit_Install();
             } else g_cfg.enabled = false;

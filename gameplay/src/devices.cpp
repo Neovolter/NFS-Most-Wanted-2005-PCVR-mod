@@ -2,6 +2,8 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <ctype.h>
+#include <errno.h>
+#include <stdlib.h>
 
 const char* const kAxisNames[8] = {"x", "y", "z", "rx", "ry", "rz", "s0", "s1"};
 
@@ -154,13 +156,35 @@ static const struct { const char* name; int vk; } kKeys[] = {
     {"BACKSLASH", VK_OEM_5}, {"RBRACKET", VK_OEM_6}, {"APOSTROPHE", VK_OEM_7},
 };
 
+// Parse an unsigned decimal index. Callers that need a delimiter supply end;
+// otherwise the entire string must be consumed.
+static bool ParseUnsigned(const char* s, unsigned long maxValue, int& value,
+                          const char** end = nullptr) {
+    if (!isdigit((unsigned char)*s)) return false;
+    errno = 0;
+    char* parsed = nullptr;
+    unsigned long n = strtoul(s, &parsed, 10);
+    if (errno != 0 || parsed == s || n > maxValue || (!end && *parsed != '\0')) return false;
+    value = (int)n;
+    if (end) *end = parsed;
+    return true;
+}
+
 int ParseKeyName(const char* s) {
     if (!s[0]) return 0;
-    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) return (int)strtol(s, nullptr, 16);
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        if (!isxdigit((unsigned char)s[2])) return 0;
+        errno = 0;
+        char* end = nullptr;
+        unsigned long vk = strtoul(s + 2, &end, 16);
+        if (errno != 0 || *end != '\0' || vk == 0 || vk > 0xFF) return 0;
+        return (int)vk;
+    }
     if (!s[1] && (isalnum((unsigned char)s[0]))) return toupper((unsigned char)s[0]);
     if ((s[0] == 'F' || s[0] == 'f') && isdigit((unsigned char)s[1])) {
-        int n = atoi(s + 1);
-        if (n >= 1 && n <= 24) return VK_F1 + n - 1;
+        int n = 0;
+        if (!ParseUnsigned(s + 1, 24, n) || n < 1) return 0;
+        return VK_F1 + n - 1;
     }
     for (auto& k : kKeys)
         if (_stricmp(k.name, s) == 0) return k.vk;
@@ -191,26 +215,28 @@ static bool ParseOne(std::string t, Binding& b, std::string* err) {
     if (t.compare(0, 3, "joy") != 0) return fail("expected key:<name> or joy<N>:<input>");
     const char* p = t.c_str() + 3;
     if (!isdigit((unsigned char)*p)) return fail("missing device number after 'joy'");
-    b.joy = atoi(p);
-    if (b.joy < 0 || b.joy >= kMaxJoys) return fail("device number out of range (0-7)");
-    while (isdigit((unsigned char)*p)) p++;
-    if (*p++ != ':') return fail("missing ':' after device");
+    const char* end = nullptr;
+    if (!ParseUnsigned(p, (unsigned long)kMaxJoys - 1, b.joy, &end))
+        return fail("device number out of range (0-7)");
+    if (*end != ':') return fail("missing ':' after device");
+    p = end + 1;
     b.invert = false;
     if (*p == '-') {
         b.invert = true;
         p++;
     }
-    if (p[0] == 'b' && isdigit((unsigned char)p[1])) {
+    if (p[0] == 'b') {
+        if (!ParseUnsigned(p + 1, 127, b.index))
+            return fail("button index out of range (0-127)");
         b.kind = BK_BUTTON;
-        b.index = atoi(p + 1);
-        return b.index < 128 ? true : fail("button index out of range (0-127)");
+        return true;
     }
-    if (strncmp(p, "pov", 3) == 0 && isdigit((unsigned char)p[3])) {
+    if (strncmp(p, "pov", 3) == 0) {
+        const char* dir = nullptr;
+        if (!ParseUnsigned(p + 3, 3, b.index, &dir))
+            return fail("pov index out of range (0-3)");
+        if (*dir != ':') return fail("pov needs a direction, e.g. pov0:up");
         b.kind = BK_POV;
-        b.index = p[3] - '0';
-        if (b.index > 3) return fail("pov index out of range (0-3)");
-        const char* dir = strchr(p, ':');
-        if (!dir) return fail("pov needs a direction, e.g. pov0:up");
         dir++;
         static const char* dirs[4] = {"up", "right", "down", "left"};
         for (int i = 0; i < 4; i++)

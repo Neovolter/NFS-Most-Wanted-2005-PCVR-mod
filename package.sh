@@ -31,6 +31,9 @@ OUT="dist/mw2005-immersion-pack-$VERSION"
 ZIP="$OUT.zip"
 rm -rf "$OUT" "$ZIP"
 mkdir -p "$OUT/scripts"
+PS=pwsh; command -v pwsh >/dev/null || PS=powershell
+$PS -NoProfile -ExecutionPolicy Bypass -File ./prepare-extra-options.ps1 -Destination "$OUT/extras/ExtraOptions"
+cp release/Install-ExtraOptions.ps1 release/EXTRA-OPTIONS.md "$OUT/"
 cp "$LOADER" "$OUT/dinput8.dll"
 cp vr/bin/d3d9.dll "$OUT/scripts/nfsmw_vr.asi"
 cp ffb/build/dinput8.dll "$OUT/scripts/nfsmw_ffb.asi"
@@ -54,7 +57,17 @@ if [ -n "$NFSMW_SETTINGS" ] && [ -z "$NFSMW_NO_SETTINGS" ]; then
     done
 fi
 cp release/README.txt release/FIXES.md gameplay/TUNING.md release/LICENSE-asi-loader.txt release/LICENSE-widescreen-fix.txt LICENSE "$OUT/"
+cp -a drivermod "$OUT/"
 cp gameplay/third_party/imgui/LICENSE.txt "$OUT/LICENSE-imgui.txt"
+for required in Install-ExtraOptions.ps1 EXTRA-OPTIONS.md \
+    extras/ExtraOptions/scripts/NFSMWExtraOptions.asi \
+    extras/ExtraOptions/scripts/NFSMWExtraOptionsSettings.ini \
+    extras/ExtraOptions/README-upstream.txt \
+    extras/ExtraOptions/LICENSE-extra-options.txt drivermod/README.txt; do
+    [ -f "$OUT/$required" ] || { echo "missing package file: $required" >&2; exit 1; }
+done
+set -- "$OUT"/extras/ExtraOptions/NFSMWExOpts-source-*.zip
+[ -f "$1" ] || { echo "missing Extra Options source archive" >&2; exit 1; }
 PS=pwsh; command -v pwsh >/dev/null || PS=powershell
 $PS -NoProfile -Command "Compress-Archive -Path '$OUT/*' -DestinationPath '$ZIP'"
 echo "packaged $ZIP"

@@ -15,6 +15,7 @@
 #include "physics.h"
 #include "cars.h"
 #include "inisave.h"
+#include "extra_options.h"
 #include "draw2d.h"
 #include "telemetry.h"
 #include <d3d9.h>
@@ -82,6 +83,41 @@ void DrawGauge(const EngineStatus& st, int W, int H, float k) {
 // CAR switches the current car between its own physics values and the [Physics] ones; the
 // per-car sliders (Physics_IsPerCar) are saved to the car's section while it has its own.
 enum Kind { HEADER, TOGGLE, NUMBER, BIND, LINK, CAR, ACTION, SOUND, PAGE, RESET };
+
+float s_extra[extra_options::count];
+float s_extraSaved[extra_options::count];
+std::string s_extraPath;
+bool s_extraLoaded = false;
+
+int ExtraIndex(const void* value) {
+    for (int i = 0; i < extra_options::count; i++)
+        if (value == &s_extra[i]) return i;
+    return -1;
+}
+
+void LoadExtraOptions() {
+    HMODULE mod = GetModuleHandleA("NFSMWExtraOptions.asi");
+    char path[MAX_PATH] = {};
+    if (!mod || !GetModuleFileNameA(mod, path, MAX_PATH)) return;
+    std::string file(path);
+    size_t slash = file.find_last_of("\\/");
+    if (slash == std::string::npos) return;
+    file.resize(slash + 1);
+    file += "NFSMWExtraOptionsSettings.ini";
+    if (GetFileAttributesA(file.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    if (s_extraLoaded) return;
+    s_extraPath = file;
+    for (int i = 0; i < extra_options::count; i++)
+        s_extra[i] = s_extraSaved[i] = extra_options::Read(file, i);
+    s_extraLoaded = true;
+}
+
+const char* ExtraStatus() {
+    if (s_extraLoaded) return "Loaded - INI edits require a game restart";
+    if (GetModuleHandleA("NFSMWExtraOptions.asi")) return "Loaded, but INI missing - controls unavailable";
+    return "Not loaded - run Install-ExtraOptions.ps1, then restart";
+}
+
 enum { BF_REQUIRED = 1, BF_CLUTCH = 2, BF_STEER = 8, BF_PEDAL = 16, BF_GAME = 32, BF_ONOFF = 64 };
 
 // Settings of the other mods, changed live through their exports and saved to their .ini: the
@@ -111,7 +147,7 @@ constexpr struct {
     {MOD_VR, "SteeringWheelAngle", 0.0f},   // live, not a setting: the wheel's angle for the cockpit
     {MOD_VR, "SeatRight", 0.0f}, {MOD_VR, "SeatUp", 0.0f}, {MOD_VR, "SeatForward", 0.0f},
     {MOD_VR, "SeatReset", 0.0f},            // live: the seat bindings held now (-1, 0, 1)
-    {MOD_VR, "HideArms", 1.0f},
+    {MOD_VR, "HideArms", 1.0f}, {MOD_VR, "CinematicCameras", 1.0f},
     {MOD_FFB, "EngineRumble", 0.05f},
     {MOD_FFB, "Crashes", 1.0f}, {MOD_FFB, "Scrapes", 0.8f},
     {MOD_FFB, "Breakables", 0.4f},
@@ -158,12 +194,16 @@ constexpr struct {
     {MOD_FFB, "MinForce", 0.0f},
     {MOD_FFB, "RearSlide", 0.0f},
     {MOD_VR, "WheelPositionRight", 0.0f}, {MOD_VR, "WheelPositionUp", 0.0f},
+    {MOD_VR, "CockpitHandbrake", 0.0f}, {MOD_VR, "CockpitShiftUp", 0.0f}, {MOD_VR, "CockpitShiftDown", 0.0f},
+    {MOD_VR, "ShowCustomDriverModel", 0.0f},
+    {MOD_VR, "AnimatedDriverSpread", 1.0f},
+    {MOD_VR, "AnimatedDriverSave", 0.0f},
 };
 enum {
     FFB_GAIN, FFB_ALIGNING, FFB_CENTERING, FFB_DAMPING, FFB_FRICTION, FFB_SOFTLOCK,
     FFB_INVERT, FFB_DEVICE, FFB_SOFTLOCKAT, FFB_GAMECONTROLLER, FFB_MENUCONTROLLER, FFB_MENUAXES,
     VR_HUDWIDTH, VR_HUDDISTANCE, VR_HUDHEIGHT, VR_NEARZ, VR_WHEELANGLE,
-    VR_SEATRIGHT, VR_SEATUP, VR_SEATFORWARD, VR_SEATRESET, VR_HIDEARMS,
+    VR_SEATRIGHT, VR_SEATUP, VR_SEATFORWARD, VR_SEATRESET, VR_HIDEARMS, VR_CINEMATICCAMERAS,
     FFB_ENGINE, FFB_CRASHES, FFB_SCRAPES, FFB_BREAKABLES, VR_MIRRORBRIGHTNESS, VR_MIRRORCONTRAST,
     VR_WHEELOVERHUD, VR_MENUOPEN, FFB_OFFROAD, VR_HUDPERCAR, VR_HUDRIGHT, FFB_LANDING, FFB_CARHITS,
     VR_DASH, VR_DASHRIGHT, VR_DASHUP, VR_DASHZOOM,
@@ -189,9 +229,13 @@ enum {
     FFB_MINFORCE,
     FFB_REARSLIDE,
     VR_WHEELPOSITION,           // 2: move the steering wheel itself right, up
-    EXT_COUNT = VR_WHEELPOSITION + 2
+    VR_COCKPITHANDBRAKE = VR_WHEELPOSITION + 2, VR_COCKPITSHIFTUP, VR_COCKPITSHIFTDOWN,
+    VR_SHOWCUSTOMDRIVER,
+    VR_ANIMATEDDRIVERSPREAD, VR_ANIMATEDDRIVERSAVE,
+    EXT_COUNT
 };
 static_assert(sizeof(kExt) / sizeof(kExt[0]) == EXT_COUNT, "kExt and the EXT enum differ");
+static_assert(VR_ANIMATEDDRIVERSAVE == EXT_COUNT - 1, "animated driver setting must match its bridge entry");
 // Each block of the EXT enum names the kExt entry at its index (a row pointing at its neighbour
 // made every dashboard setting move another element).
 constexpr bool KeyIs(const char* a, const char* b) { return *a == *b && (!*a || KeyIs(a + 1, b + 1)); }
@@ -207,6 +251,8 @@ static_assert(KeyIs(kExt[FFB_KERBS].key, "Kerbs"), "kExt out of order at FFB_KER
 static_assert(KeyIs(kExt[FFB_SURFACE].key, "SurfaceRumble"), "kExt out of order at FFB_SURFACE");
 static_assert(KeyIs(kExt[FFB_MINFORCE].key, "MinForce"), "kExt out of order at FFB_MINFORCE");
 static_assert(KeyIs(kExt[FFB_REARSLIDE].key, "RearSlide"), "kExt out of order at FFB_REARSLIDE");
+static_assert(KeyIs(kExt[VR_WHEELPOSITION].key, "WheelPositionRight"), "kExt out of order at VR_WHEELPOSITION");
+static_assert(KeyIs(kExt[VR_WHEELPOSITION + 1].key, "WheelPositionUp"), "kExt out of order at VR_WHEELPOSITION + 1");
 static_assert(KeyIs(kExt[VR_ANISOTROPIC].key, "Anisotropic"), "kExt out of order at VR_ANISOTROPIC");
 static_assert(KeyIs(kExt[VR_SHADOWRES].key, "ShadowRes"), "kExt out of order at VR_SHADOWRES");
 static_assert(KeyIs(kExt[VR_SHAREDSHADOWS].key, "SharedShadows"), "kExt out of order at VR_SHAREDSHADOWS");
@@ -435,9 +481,26 @@ const Item kItems[] = {
     LINK_("Damage and tires", "DAMAGE AND TIRES"),
     LINK_("Physics", "PHYSICS"),
     LINK_("Traffic and HUD", "TRAFFIC AND HUD"),
+    LINK_("Extra Options", "EXTRA OPTIONS"),
     LINK_("Telemetry", "TELEMETRY"),
     LINK_("VR", "VR"),
+    LINK_("Animated Driver", "ANIMATED DRIVER (ASSETS REQUIRED)"),
     LINK_("Menu and testing", "MENU AND TESTING"),
+
+    PAGE_("EXTRA OPTIONS"),
+    BACK_,
+    {ACTION, "Plugin status", nullptr, "ExtraStatus", nullptr, 0, 0, 0, 0, nullptr, 0},
+    HEADER_("EXOPTS TEAM - GPLv3 - SEE EXTRA-OPTIONS.md"),
+    HEADER_("SAVED ON F4 CLOSE - RESTART GAME TO APPLY"),
+    HEADER_("QUICK RACE LIMITS (CHOOSE RACE VALUES IN GAME)"),
+    {NUMBER, "Maximum opponents", "OpponentControllers", "Maximum", &s_extra[0], 0, 15, 1, 1, "%.0f", 0},
+    {NUMBER, "Random Race maximum opponents", "OpponentControllers", "RandomRace", &s_extra[1], 0, 15, 1, 1, "%.0f", 0},
+    {NUMBER, "Maximum laps", "LapControllers", "Maximum", &s_extra[2], 0, 127, 1, 1, "%.0f", 0},
+    HEADER_("TRAFFIC PRESETS - NOT FREE-ROAM CAR LIMITS"),
+    {NUMBER, "Minimum traffic preset", "TrafficControllers", "Low", &s_extra[3], 0, 100, 1, 1, "%.0f", 0},
+    {NUMBER, "Moderate traffic preset", "TrafficControllers", "Medium", &s_extra[4], 0, 100, 1, 1, "%.0f", 0},
+    {NUMBER, "Maximum traffic preset", "TrafficControllers", "High", &s_extra[5], 0, 100, 1, 1, "%.0f", 0},
+    HEADER_("15-OPPONENT STABILITY UNVERIFIED - BACK UP SAVES"),
 
     PAGE_("CONTROLS"),
     BACK_,
@@ -565,10 +628,13 @@ const Item kItems[] = {
     BACK_,
     HEADER_("CAR DAMAGE"),
     {TOGGLE, "Car damage", "Damage", "Damage", &g_cfg.damage, 0, 0, 0, 0, nullptr, 0},
+    {NUMBER, "Minimum damaging impact", "Damage", "MinImpact", &g_cfg.damageMinImpact, 0.0f, 100.0f, 0.5f, 1, "%.1f m/s", 0},
     {NUMBER, "Damage strength", "Damage", "Strength", &g_cfg.damageStrength, 0.1f, 5.0f, 0.1f, 1, "%.1fx", 0},
     {NUMBER, "Power loss from", "Damage", "PowerLossStart", &g_cfg.damageLossStart, 0.0f, 0.95f, 0.05f, 100, "%.0f%% damage", 0},
     {NUMBER, "Power lost at full damage", "Damage", "PowerLoss", &g_cfg.damageLoss, 0.0f, 1.0f, 0.05f, 100, "%.0f%%", 0},
     {TOGGLE, "Engine smoke when damaged", "Damage", "Smoke", &g_cfg.damageSmoke, 0, 0, 0, 0, nullptr, 0},
+    {NUMBER, "Engine smoke trail speed", "Damage", "SmokeTrail", &g_cfg.smokeTrail, 0.0f, 5.0f, 0.05f, 100, "%.0f%%", 0},
+    {NUMBER, "Engine smoke position (per car, +back)", "Smoke", "Back", &g_cfg.engineSmokeBack, -5.0f, 5.0f, 0.05f, 1, "%.2f m", 0},
     HEADER_("POPPED TIRES"),
     {TOGGLE, "Drivable popped tires", "Tires", "PoppedTires", &g_cfg.poppedTires, 0, 0, 0, 0, nullptr, 0},
     {NUMBER, "Popped tire handicap", "Tires", "Handicap", &g_cfg.tireHandicap, 0.0f, 3.0f, 0.05f, 1, "%.2fx", 0},
@@ -604,6 +670,7 @@ const Item kItems[] = {
     {NUMBER, "Throttle takes side grip", "Physics", "FrictionCircle", &g_cfg.frictionCircle, 0.0f, 3.0f, 0.05f, 100, "%.0f%%", 0},
     HEADER_("DOWNFORCE"),
     {NUMBER, "Downforce (of the car's own)", "Physics", "Downforce", &g_cfg.downforce, -0.25f, 2.0f, 0.01f, 100, "%.0f%%", 0},
+    {TOGGLE, "Downforce grows with speed squared", "Physics", "DownforceSquared", &g_cfg.downforceSquared, 0, 0, 0, 0, nullptr, 0},
     HEADER_("OTHER"),
     {NUMBER, "Wall bounce", "Physics", "WallBounce", &g_cfg.wallBounce, 0.0f, 1.0f, 0.05f, 100, "%.0f%%", 0},
     {NUMBER, "Gravity", "Physics", "Gravity", &g_cfg.gravity, 0.1f, 3.0f, 0.05f, 1, "%.2f g", 0},
@@ -627,9 +694,16 @@ const Item kItems[] = {
     PAGE_("TRAFFIC AND HUD"),
     BACK_,
     HEADER_("TRAFFIC"),
+    {NUMBER, "Offline race traffic floor", "Traffic", "RaceDensityFloor", &g_cfg.raceTrafficFloor, -1, 100, 5, 1, "%.0f / 100", 0},
+    {NUMBER, "Offline traffic multiplier", "Traffic", "CareerMultiplier", &g_cfg.careerTrafficMultiplier, 1, 10, 0.5f, 100, "%.0f%%", 0},
+    {NUMBER, "Career opponent speed", "Races", "OpponentSpeed", &g_cfg.opponentSpeed, 0.25f, 2.0f, 0.05f, 100, "%.0f%%", 0},
+    HEADER_("OPPONENT SPEED: LIVE IN CAREER; 100% IS STOCK"),
+    HEADER_("TRAFFIC: LIVE, OFFLINE RACES / FREE ROAM; STOCK IN DRAG"),
+    HEADER_("FREE ROAM USES RACE FLOOR; SPAWN LIMITS STILL APPLY"),
     {TOGGLE, "No head-on ramming SUVs", "Traffic", "NoHeavySupport", &g_cfg.noHeavySupport, 0, 0, 0, 0, nullptr, 0},
     {TOGGLE, "Drive drag races normally", "Races", "NormalDragRaces", &g_cfg.normalDragRaces, 0, 0, 0, 0, nullptr, 0},
     {TOGGLE, "Normal HUD in drag races", "Races", "NormalDragHud", &g_cfg.normalDragHud, 0, 0, 0, 0, nullptr, 0},
+    {NUMBER, "Tollbooth starting time bonus", "Races", "TollboothTimeBonus", &g_cfg.tollboothTimeBonus, 0, 300, 5, 1, "+%.0f s", 0},
     HEADER_("HUD"),
     {TOGGLE, "Damage / heat meter", "HUD", "Meter", &g_cfg.hudMeter, 0, 0, 0, 0, nullptr, 0},
     {TOGGLE, "Speedbreaker", "HUD", "Speedbreaker", &g_cfg.speedbreaker, 0, 0, 0, 0, nullptr, 0},
@@ -682,6 +756,7 @@ const Item kItems[] = {
     LINK_("Triangle editor (hide, black, steering wheel)", "TRIANGLE EDITOR"),
     HEADER_("VIEW"),
     {NUMBER, "Hide the driver's arms and hands", "VR", "HideArms", &s_ext[VR_HIDEARMS], 0.0f, 1.0f, 1.0f, 1, "%.0f", BF_ONOFF},
+    {NUMBER, "Third-person cinematic cameras", "VR", "CinematicCameras", &s_ext[VR_CINEMATICCAMERAS], 0.0f, 1.0f, 1.0f, 1, "%.0f", BF_ONOFF},
     {NUMBER, "Steering wheel rendered in front of HUD", "VR", "WheelOverHud", &s_ext[VR_WHEELOVERHUD], 0.0f, 1.0f, 1.0f, 1, "%.0f", BF_ONOFF},
     {NUMBER, "Mirror brightness", "VR", "MirrorBrightness", &s_ext[VR_MIRRORBRIGHTNESS], 0.5f, 3.0f, 0.05f, 100, "%.0f%%", 0},
     {NUMBER, "Mirror contrast", "VR", "MirrorContrast", &s_ext[VR_MIRRORCONTRAST], 0.5f, 3.0f, 0.05f, 100, "%.0f%%", 0},
@@ -747,15 +822,28 @@ const Item kItems[] = {
     {ACTION, "Pick triangles (the menu hides)", nullptr, "EdPick", nullptr, 0, 0, 0, 0, nullptr, 0},
     {NUMBER, "Selection size", "VR", "EditMode", &s_ext[VR_EDITMODE], 0.0f, 5.0f, 1.0f, 1, "%.0f", 0},
     HEADER_("DO WITH THE SELECTION"),
+    {ACTION, "Copy triangle IDs to clipboard", nullptr, "EdCopy", nullptr, 0, 0, 0, 0, nullptr, 0},
     {ACTION, "Hide", nullptr, "EdHide", nullptr, 0, 0, 0, 0, nullptr, 0},
     {ACTION, "Draw black", nullptr, "EdBlack", nullptr, 0, 0, 0, 0, nullptr, 0},
     {ACTION, "Add to the steering wheel", nullptr, "EdWheel", nullptr, 0, 0, 0, 0, nullptr, 0},
     {ACTION, "Take off the steering wheel", nullptr, "EdNoWheel", nullptr, 0, 0, 0, 0, nullptr, 0},
+    {ACTION, "Mark as handbrake", nullptr, "EdHandbrake", nullptr, 0, 0, 0, 0, nullptr, 0},
+    {ACTION, "Mark as shifter", nullptr, "EdShifter", nullptr, 0, 0, 0, 0, nullptr, 0},
+    {ACTION, "Clear handbrake / shifter marks", nullptr, "EdClearControl", nullptr, 0, 0, 0, 0, nullptr, 0},
     {ACTION, "Restore", nullptr, "EdRestore", nullptr, 0, 0, 0, 0, nullptr, 0},
     {ACTION, "Undo", nullptr, "EdUndo", nullptr, 0, 0, 0, 0, nullptr, 0},
 
+    PAGE_("ANIMATED DRIVER (ASSETS REQUIRED)"),
+    BACK_,
+    HEADER_("Optional assets are not bundled"),
+    {NUMBER, "Animated driver", "VR", "ShowCustomDriverModel", &s_ext[VR_SHOWCUSTOMDRIVER], 0.0f, 1.0f, 1.0f, 1, "%.0f", BF_ONOFF},
+    HEADER_("FIT TO THIS CAR'S WHEEL"),
+    {NUMBER, "Hand spread (- / +)", "VR", "AnimatedDriverSpread", &s_ext[VR_ANIMATEDDRIVERSPREAD], 0.5f, 1.5f, 0.01f, 100, "%.0f%%", 0},
+    {ACTION, "Save for this car", nullptr, "SaveAnimatedDriver", nullptr, 0, 0, 0, 0, nullptr, 0},
+
     PAGE_("MENU AND TESTING"),
     BACK_,
+    {ACTION, "Hide Animated Driver Model", nullptr, "HideAnimatedDriver", nullptr, 0, 0, 0, 0, nullptr, 0},
     HEADER_("TESTING"),
     BINDING("Pop tires key", "Tires", "DebugPopTires", debugPopTires, 0),
     {ACTION, "Pop all four tires now", nullptr, "PopTires", nullptr, 0, 0, 0, 0, nullptr, 0},
@@ -862,7 +950,8 @@ void GoBack() {
     const char* parent = kMainPage;
     for (int i = 1, page = 0; i < kNumItems; i++) {
         if (kItems[i].kind == PAGE) page = i;
-        else if (page && kItems[i].kind == LINK && strcmp(kItems[i].section, from) == 0) parent = kItems[page].label;
+        else if (page && kItems[i].kind == LINK && strcmp(kItems[i].section, from) == 0 &&
+                 strcmp(kItems[i].label, "< Back") != 0) parent = kItems[page].label;
     }
     SetPage(parent);
     for (int i : PageRows())
@@ -1021,6 +1110,9 @@ std::string SourceText() {
 
 std::string ValueText(const Item& it, int index) {
     char buf[64];
+    if (it.value == &g_cfg.raceTrafficFloor && g_cfg.raceTrafficFloor < 0) return "Event default";
+    if (it.kind == ACTION && strcmp(it.key, "ExtraStatus") == 0) return ExtraStatus();
+    if (ExtraIndex(it.value) >= 0 && !s_extraLoaded) return "ExOpts / INI unavailable";
     if (it.value == &g_cfg.sequential) return g_cfg.sequential ? "Sequential" : "H-pattern";
     if (it.kind == TOGGLE) return *(bool*)it.value ? "On" : "Off";
     if (it.kind == CAR) return *Physics_Car() ? (Physics_OwnSettings() ? "On" : "Off") : "No car";
@@ -1213,6 +1305,10 @@ void Unbind(const Item& it) {
 // The default of a setting, from a default Config (or the FFB mod's defaults). False for items
 // without one (bindings, actions, per-mod values outside g_cfg).
 bool DefaultOf(const Item& it, float* f, bool* b, uint32_t* u) {
+    if (it.value == &g_cfg.engineSmokeBack) {
+        *f = Physics_DefaultEngineSmokeBack();
+        return true;
+    }
     static const Config def;
     const char* base = (const char*)&g_cfg;
     const char* p = (const char*)it.value;
@@ -1253,8 +1349,9 @@ const struct {
     {&g_cfg.damage, 0}, {&g_cfg.damageSmoke, 0}, {&g_cfg.poppedTires, 0},
     {&g_cfg.physics, 0}, {&s_tcMode, 1}, {&g_cfg.stability, 1}, {&g_cfg.driftAssist, 1},
     {&g_cfg.grip, 1}, {&g_cfg.character, 0}, {&g_cfg.realWeight, 0}, {&g_cfg.gripBalance, 0}, {&g_cfg.suspFirmness, 1}, {&g_cfg.rollBalance, 0}, {&g_cfg.abs, 0}, {&g_cfg.offroadGrip, 1},
-    {&g_cfg.tyreSlideGrip, 1}, {&g_cfg.rainGrip, 1}, {&g_cfg.downforce, 1}, {&g_cfg.wallBounce, 1}, {&g_cfg.frictionCircle, 0}, {&g_cfg.slideWheelspin, 0}, {&g_cfg.gravity, 1}, {&g_cfg.gravityAll, 0},
+    {&g_cfg.tyreSlideGrip, 1}, {&g_cfg.rainGrip, 1}, {&g_cfg.downforce, 1}, {&g_cfg.downforceSquared, 0}, {&g_cfg.wallBounce, 1}, {&g_cfg.frictionCircle, 0}, {&g_cfg.slideWheelspin, 0}, {&g_cfg.gravity, 1}, {&g_cfg.gravityAll, 0},
     {&g_cfg.noHeavySupport, 0}, {&g_cfg.normalDragRaces, 0}, {&g_cfg.normalDragHud, 0},
+    {&g_cfg.tollboothTimeBonus, 0},
     {&g_cfg.hudMeter, 0}, {&g_cfg.speedbreaker, 1},
 };
 
@@ -1568,6 +1665,8 @@ bool IsPickKey(const char* key) {
 
 void Change(int index, int dir) {
     const Item& it = kItems[index];
+    if (it.kind == ACTION && strcmp(it.key, "ExtraStatus") == 0) { Note(ExtraStatus()); return; }
+    if (ExtraIndex(it.value) >= 0 && !s_extraLoaded) return;
     if (it.kind == ACTION && IsGroupKey(it.key) && (dir > 0 || IsPickKey(it.key))) {
         ChangeGroup(index, it.key, dir);
         return;
@@ -1598,11 +1697,31 @@ void Change(int index, int dir) {
             GoBack();
             return;
         }
+        if (strcmp(it.key, "SaveAnimatedDriver") == 0) {
+            float* request = ExtSetting(VR_ANIMATEDDRIVERSAVE);
+            if (!request) { Note("No updated VR mod"); return; }
+            if (!*Physics_Car()) { Note("Enter a car before saving its fit"); return; }
+            *request = 1.0f;
+            Note("Hand spread save requested for the current cockpit car");
+            return;
+        }
+        if (strcmp(it.key, "HideAnimatedDriver") == 0) {
+            float* setting = ExtSetting(VR_SHOWCUSTOMDRIVER);
+            if (!setting) { Note("No VR mod"); return; }
+            *setting = 0.0f;
+            s_ext[VR_SHOWCUSTOMDRIVER] = 0.0f;
+            s_menu.dirty = true;
+            Note("Animated driver hidden (Animated Driver page restores it)");
+            return;
+        }
         if (strncmp(it.key, "Ed", 2) == 0) {
             static const struct { const char* key; int cmd; const char* note; } kEd[] = {
                 {"EdHide", 1, "Hidden"}, {"EdBlack", 2, "Drawn black"}, {"EdWheel", 3, "On the steering wheel"},
                 {"EdNoWheel", 4, "Off the steering wheel"}, {"EdRestore", 5, "Restored"}, {"EdUndo", 6, "Undone"},
-                {"EdWheelPivot", 10, "Steering wheel animation centred"}, {"EdWheelPivotReset", 11, "Steering wheel centre reset"}};
+                {"EdWheelPivot", 10, "Steering wheel animation centred"}, {"EdWheelPivotReset", 11, "Steering wheel centre reset"},
+                {"EdCopy", 12, "Copy requested (check clipboard)"},
+                {"EdHandbrake", 13, "Marked as handbrake"}, {"EdShifter", 14, "Marked as shifter"},
+                {"EdClearControl", 15, "Control marks cleared"}};
             if (strcmp(it.key, "EdPick") == 0) {
                 StartPicking();
                 return;
@@ -1684,6 +1803,15 @@ void Save() {
     std::vector<IniWrite> writes;
     for (const Item& it : kItems) {
         if (it.kind == HEADER || it.kind == LINK || it.kind == CAR || it.kind == ACTION || it.kind == PAGE || it.kind == RESET) continue;
+        int extra = ExtraIndex(it.value);
+        if (extra >= 0) {
+            if (s_extraLoaded && s_extra[extra] != s_extraSaved[extra]) {
+                const auto& setting = extra_options::settings[extra];
+                writes.push_back({s_extraPath, setting.section, setting.key, std::to_string((int)s_extra[extra])});
+                s_extraSaved[extra] = s_extra[extra];
+            }
+            continue;
+        }
         char buf[32];
         std::string text;
         if (it.kind == TOGGLE) snprintf(buf, sizeof(buf), "%d", *(bool*)it.value ? 1 : 0), text = buf;
@@ -1692,6 +1820,7 @@ void Save() {
         else text = *(std::string*)it.value;
         int ext = ExtIndex(it.value);
         if (ext >= 0) {
+            if (ext == VR_ANIMATEDDRIVERSPREAD) continue; // explicit per-car Save, never global
             if (ExtSetting(ext)) writes.push_back({ExtIniPath(ext), it.section, it.key, text});
             continue;
         }
@@ -1700,6 +1829,10 @@ void Save() {
             snprintf(buf, sizeof(buf), "%g", g_cfg.tractionControl);
             writes.push_back({IniPath(), Physics_Section(), "TractionControl", buf});
             writes.push_back({IniPath(), "Physics", "TC", g_cfg.tc ? "1" : "0"});
+            continue;
+        }
+        if (it.value == &g_cfg.engineSmokeBack) {
+            if (*Physics_Car()) writes.push_back({IniPath(), std::string("Smoke.") + Physics_Car(), "Back", text});
             continue;
         }
         std::string section = Physics_IsPerCar(it.value) ? Physics_Section() : it.section;
@@ -1756,6 +1889,7 @@ void SetOpen(bool open) {
     if (open == s_menu.open) return;
     s_menu.open = open;
     if (open) {
+        LoadExtraOptions();
         for (int i = 0; i < EXT_COUNT; i++)
             if (ExtSetting(i)) s_ext[i] = *ExtSetting(i);
         FfbRefreshDevices();
@@ -2015,7 +2149,7 @@ const struct {
     {&s_ext[VR_HIDEARMS], "Leaves out the driver model's arms and hands in the cockpit: they don't follow your hands or the wheel."},
     {&s_ext[VR_WHEELOVERHUD], "On: the car's steering wheel is drawn in front of the HUD while driving. In the pause menu, other menus and this menu the HUD is on top again."},
     {&s_ext[FFB_OFFROAD], "The wheel vibrates while the front wheels are off the road: grass, dirt, mud, gravel, sand. Stronger with both wheels off and with speed."},
-    {&s_ext[FFB_KERBS], "A kick and a short shake when a front wheel is hit from below: kerbs, bumps, potholes, a kerb on one side kicking the wheel toward that side. From the front suspension compressing quickly, so body roll and hills don't count. 0% = off (the default)."},
+    {&s_ext[FFB_KERBS], "A vehicle-hit-style shove and shake from quick front suspension compression: kerbs, bumps and potholes. More sensitive to small hits; kicks toward the side hit. Rebound and sustained compression do not repeatedly trigger it. 0% = off (the default)."},
     {&s_ext[FFB_SURFACE], "The game's own rumble for the road surface under the front tyres, at the surface's own frequency: rumble strips, cobbles and the like. Grass, dirt and gravel are Offroad vibration's. Fades in with speed. 0% = off (the default)."},
     {&s_ext[FFB_CARHITS], "A hard kick and a short shake when you hit another vehicle (traffic, cops, racers), toward the side you were pushed, full strength from 150 km/h. Only vehicles: the game tells them apart by their own object type."},
     {&s_ext[FFB_LANDING], "A hard kick and a short shake in the wheel when the car lands after a jump, stronger the longer it was in the air."},
@@ -2078,6 +2212,8 @@ const struct {
     {&g_cfg.engineBrakeFade, "Throttle at which the engine stops braking the car. The game fades engine braking out only at full throttle, so the first 25-40% of the pedal did nothing. 100% = the game's. Every game mode and gearbox."},
     {&g_cfg.damage, "Crashes damage the car; at 100% it is totaled."},
     {&g_cfg.damageStrength, "Damage per hit."},
+    {&g_cfg.damageMinImpact, "Minimum impact-induced speed change (impulse divided by car mass), not driving speed. Hits at or below this cause no damage. Default: 8 m/s (28.8 km/h speed change)."},
+    {&g_cfg.smokeTrail, "How much of the car's velocity engine smoke keeps. 0% leaves it behind; 100% matches the car's initial velocity; up to 500% compensates for smoke slowing down. Default: 80%. Saved live."},
     {&g_cfg.damageLossStart, "Damage where the engine starts losing power."},
     {&g_cfg.damageLoss, "Torque lost at 100% damage."},
     {&g_cfg.damageSmoke, "A damaged engine smokes."},
@@ -2109,7 +2245,8 @@ const struct {
     {&g_cfg.tyreSlideGrip, "How much grip a tyre keeps once it slides well past its limit, compared with its best. Lower (75-80%): a slide grows unless you catch it with countersteer, a car that needs care. Higher (90-95%): forgiving, slides stay small and the car hangs on. 100% = the game's tyres (no drop past the limit). Not on grass and dirt. Per car."},
     {&g_cfg.tyrePeakAngle, "How far a tyre slips sideways before it gives its best grip. Lower (5-6 deg): sharp and quick to respond, but it lets go suddenly. Higher (10-12 deg): softer, more warning before it slides. Road tyres are about 6 to 10 deg. Per car."},
     {&g_cfg.rainGrip, "Tyre grip in the rain (90% = 10% less), from a light rain on."},
-    {&g_cfg.downforce, "This car's own aerodynamic downforce, in % of what the game gives it at 250 km/h, so each car keeps its own aero (and the pause menu's aero tuning). It grows with the square of the speed, as real aero does (the game's grows in a straight line, already strong in town), so it matters in fast corners: more, the car grips harder at speed; less, it gets lighter and looser the faster you go; nothing changes in slow corners. Below 0 it turns into lift. The log shows how much it is for each car. Per car."},
+    {&g_cfg.downforce, "This car's own aerodynamic downforce, in % of what the game gives it, so each car keeps its own aero (and the pause menu's aero tuning). It pushes the car down harder the faster it goes, so it matters in fast corners: more, the car grips harder at speed; less, it gets lighter and looser the faster you go; nothing changes in slow corners. Below 0 it turns into lift. The log shows how much it is for each car. Per car."},
+    {&g_cfg.downforceSquared, "On: the downforce grows with the square of the speed, as real aero does: the same as the game's (times Downforce) at 250 km/h, a fifth of it at 50 km/h, so the car is no longer glued down in town. Off: the game's straight line, already strong at low speed. Every car."},
     {&g_cfg.slideWheelspin, "How freely the driven wheels spin up once their tyres slide under power. The game keeps a sliding wheel turning nearly at road speed, so in a drift the revs stay flat and the throttle hardly changes the slide. Higher: the wheels spin up past the limit and the revs climb, and the throttle steers the slide (more throttle, more angle). 0% = the game's. Per car."},
     {&g_cfg.frictionCircle, "A tyre's grip is shared between driving and cornering. At 100%, flooring it in a low gear takes side grip away from the driven tyres: a rear drive car steps out, a front drive car pushes wide, and easing off tightens the line again. At speed in a high gear it changes little. 0% = the game's (the throttle hardly affects cornering). Above 100% exaggerates it, for testing. Per car."},
     {&g_cfg.suspFirmness, "Springs, anti-roll bars and dampers together, in % of this car's own. Softer: more body roll, the nose dives under braking and lifts under throttle, a lazier car with more warning. Firmer: flatter and sharper, a little less grip at the limit. Per car."},
@@ -2120,6 +2257,7 @@ const struct {
     {&g_cfg.gravityAll, "Gravity applies to AI and traffic too."},
     {&g_cfg.noHeavySupport, "No heavy support: the SUVs a pursuit sends to ram you head-on out of oncoming traffic don't come. SUV patrols and SUVs in roadblocks still do."},
     {&g_cfg.normalDragHud, "Drag races show the normal race HUD (tachometer, speedometer, minimap, damage meter) instead of the drag HUD. Applies from the next race."},
+    {&g_cfg.tollboothTimeBonus, "Extra seconds at the start of a tollbooth race. Applies once per start/restart, never at checkpoints. Change before starting or restarting the race."},
     {&g_cfg.normalDragRaces, "Drag races without the drag mechanics for your car: you steer (no automatic lane changes), the normal engine, shifting and damage, so the wheel, shifter, engine wear and damage mods work. Opponents and the race itself are unchanged. Applies from the next race."},
     {&g_cfg.hudMeter, "The speedbreaker meter shows car damage, with engine heat in red."},
     {&g_cfg.speedbreaker, "Keep the game's speedbreaker."},
@@ -2212,9 +2350,114 @@ struct ImState {
     bool mouseUsed = false;             // the mouse moved while the menu was open: show its cursor
     bool wasOpen = false;
     HWND hookedWnd = nullptr;           // game window whose WndProc we chained (mouse wheel)
-    WNDPROC origProc = nullptr;
     volatile LONG wheel = 0;            // WM_MOUSEWHEEL delta since the last frame
 } s_im;
+
+// Keep the original procedure with its HWND: a device reset or focus change can replace the game
+// window, and every window must chain to its own procedure when the hook moves.
+constexpr int kMaxMouseHooks = 4;
+LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+struct MouseHook {
+    HWND hwnd = nullptr;
+    WNDPROC origProc = nullptr;
+} s_mouseHooks[kMaxMouseHooks];
+
+MouseHook* FindMouseHook(HWND hwnd) {
+    for (auto& hook : s_mouseHooks)
+        if (hook.hwnd == hwnd) return &hook;
+    return nullptr;
+}
+
+void ForgetMouseHook(HWND hwnd) {
+    if (MouseHook* hook = FindMouseHook(hwnd)) *hook = {};
+}
+
+WNDPROC ReplaceWndProc(HWND hwnd, WNDPROC proc) {
+    SetLastError(ERROR_SUCCESS);
+    LONG_PTR previous = SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)proc);
+    if (!previous) {
+        DWORD error = GetLastError();
+        Log("ui: WndProc change for %p failed (error %lu)", hwnd, error);
+        return nullptr;
+    }
+    return (WNDPROC)previous;
+}
+
+bool RestoreMouseWindow(HWND hwnd) {
+    MouseHook* hook = FindMouseHook(hwnd);
+    if (!hook) return true;
+    if (!IsWindow(hwnd)) {
+        ForgetMouseHook(hwnd);         // destroyed windows cannot be restored
+        return true;
+    }
+    SetLastError(ERROR_SUCCESS);
+    WNDPROC current = (WNDPROC)GetWindowLongPtrA(hwnd, GWLP_WNDPROC);
+    if (!current && GetLastError()) {
+        Log("ui: WndProc read for %p failed (error %lu)", hwnd, GetLastError());
+        return false;
+    }
+    if (current != &MenuWndProc) {
+        ForgetMouseHook(hwnd);         // somebody else has already replaced our hook
+        return true;
+    }
+    if (!hook->origProc || hook->origProc == &MenuWndProc) {
+        Log("ui: refusing to restore a self-chained WndProc for %p", hwnd);
+        return false;
+    }
+    if (!ReplaceWndProc(hwnd, hook->origProc)) return false;
+    ForgetMouseHook(hwnd);
+    return true;
+}
+
+void HookMouseWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || hwnd == s_im.hookedWnd) return;
+    if (FindMouseHook(hwnd)) {
+        // Already hooked by us (for example after an external procedure change was undone).
+        if (s_im.hookedWnd && !RestoreMouseWindow(s_im.hookedWnd)) return;
+        s_im.hookedWnd = hwnd;
+        return;
+    }
+    SetLastError(ERROR_SUCCESS);
+    WNDPROC current = (WNDPROC)GetWindowLongPtrA(hwnd, GWLP_WNDPROC);
+    if (!current && GetLastError()) {
+        Log("ui: WndProc read for %p failed (error %lu)", hwnd, GetLastError());
+        return;
+    }
+    if (current == &MenuWndProc) {
+        Log("ui: refusing to self-chain the WndProc for %p", hwnd);
+        return;
+    }
+    MouseHook* slot = nullptr;
+    for (auto& hook : s_mouseHooks)
+        if (!hook.hwnd) { slot = &hook; break; }
+    if (!slot) {
+        Log("ui: no free WndProc hook slot for %p", hwnd);
+        return;
+    }
+    // Record it before installing the hook so a synchronous message can already find its original.
+    *slot = {hwnd, current};
+    if (s_im.hookedWnd && !RestoreMouseWindow(s_im.hookedWnd)) {
+        ForgetMouseHook(hwnd);
+        return;
+    }
+    s_im.hookedWnd = nullptr;
+    WNDPROC previous = ReplaceWndProc(hwnd, &MenuWndProc);
+    if (!previous) {
+        ForgetMouseHook(hwnd);         // the old window was restored; the new one was left alone
+        return;
+    }
+    if (previous == &MenuWndProc) {
+        // Do not chain to ourselves if another installer won a race. Roll back when possible;
+        // otherwise retain the real original so MenuWndProc remains safe.
+        Log("ui: WndProc for %p was already hooked during installation", hwnd);
+        slot->origProc = current;
+        if (ReplaceWndProc(hwnd, current)) ForgetMouseHook(hwnd);
+        else s_im.hookedWnd = hwnd;
+        return;
+    }
+    slot->origProc = previous;
+    s_im.hookedWnd = hwnd;
+}
 
 // The game reads the mouse through DirectInput, so the wheel only shows up as window messages:
 // count them while the menu is open, and pass every message on.
@@ -2236,7 +2479,10 @@ LRESULT CALLBACK MenuWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ReleaseSRWLockExclusive(&s_typed.lock);
         }
     }
-    return CallWindowProcA(s_im.origProc, hwnd, msg, wp, lp);
+    MouseHook* hook = FindMouseHook(hwnd);
+    WNDPROC original = hook ? hook->origProc : nullptr;
+    if (!original || original == &MenuWndProc) return DefWindowProcA(hwnd, msg, wp, lp);
+    return CallWindowProcA(original, hwnd, msg, wp, lp);
 }
 
 const ImU32 kAccent = IM_COL32(255, 150, 0, 255);
@@ -2437,10 +2683,7 @@ void FeedMouse(IDirect3DDevice9* dev, int W, int H) {
         io.AddMouseButtonEvent(0, false);
         return;
     }
-    if (hwnd != s_im.hookedWnd && IsWindow(hwnd)) {
-        s_im.origProc = (WNDPROC)SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)&MenuWndProc);
-        s_im.hookedWnd = hwnd;
-    }
+    if (hwnd != s_im.hookedWnd && IsWindow(hwnd)) HookMouseWindow(hwnd);
     LONG wheel = InterlockedExchange(&s_im.wheel, 0);
     if (wheel) io.AddMouseWheelEvent(0.0f, wheel / (float)WHEEL_DELTA);
     if (s_im.wasOpen && (pt.x != s_im.mouseAt.x || pt.y != s_im.mouseAt.y)) s_im.mouseUsed = true;
@@ -2468,8 +2711,8 @@ bool Switch(const char* id, bool on, float k) {
 }
 
 // The value side of a setting row, `w` wide. Changes made with the mouse go through the same
-// code as the bindings' Left/Right.
-void ValueWidget(int i, float w, float k) {
+// code as the bindings' Left/Right. `readOnly` keeps main-page previews from changing anything.
+void ValueWidget(int i, float w, float k, bool readOnly) {
     const Item& it = kItems[i];
     ImGui::PushID(i);
     float x0 = ImGui::GetCursorPosX();
@@ -2478,7 +2721,8 @@ void ValueWidget(int i, float w, float k) {
         case TOGGLE:
         case CAR: {
             bool on = it.kind == TOGGLE ? *(bool*)it.value : (*Physics_Car() && Physics_OwnSettings());
-            if (Switch("sw", on, k)) {
+            bool clicked = Switch("sw", on, k);
+            if (!readOnly && clicked) {
                 s_menu.sel = i;
                 Change(i, +1);
             }
@@ -2488,6 +2732,10 @@ void ValueWidget(int i, float w, float k) {
             break;
         }
         case NUMBER: {
+            if (ExtraIndex(it.value) >= 0 && !s_extraLoaded) {
+                ImGui::TextDisabled("ExOpts / INI unavailable");
+                break;
+            }
             int ext = ExtIndex(it.value);
             if (ext >= 0 && !ExtSetting(ext)) {
                 ImGui::AlignTextToFramePadding();
@@ -2500,7 +2748,8 @@ void ValueWidget(int i, float w, float k) {
             std::string fmt;   // the text from ValueText (Off, Hidden, a device name...), as a format without conversions
             v += CarValue(it);
             for (char ch : v) fmt += ch == '%' ? std::string("%%") : std::string(1, ch);
-            if (ImGui::SliderFloat("##v", &shown, it.lo * it.show, it.hi * it.show, fmt.c_str(), ImGuiSliderFlags_NoInput)) {
+            bool changed = ImGui::SliderFloat("##v", &shown, it.lo * it.show, it.hi * it.show, fmt.c_str(), ImGuiSliderFlags_NoInput);
+            if (!readOnly && changed) {
                 val = Clamp(roundf(shown / it.show / it.step) * it.step, it.lo, it.hi);
                 s_menu.sel = i;
                 AfterNumberChange(it);
@@ -2511,13 +2760,15 @@ void ValueWidget(int i, float w, float k) {
             bool capturing = i == s_menu.capture;
             float clearW = ImGui::GetFrameHeight();
             if (capturing) ImGui::PushStyleColor(ImGuiCol_Button, Blink(300) ? ImVec4(1.0f, 0.59f, 0.0f, 0.55f) : ImVec4(0.3f, 0.2f, 0.05f, 1.0f));
-            if (ImGui::Button(v.c_str(), ImVec2(w - clearW - ImGui::GetStyle().ItemSpacing.x, 0)) && !capturing && s_menu.capture < 0) {
+            bool clicked = ImGui::Button(v.c_str(), ImVec2(w - clearW - ImGui::GetStyle().ItemSpacing.x, 0));
+            if (!readOnly && clicked && !capturing && s_menu.capture < 0) {
                 s_menu.sel = i;
                 Change(i, +1);
             }
             if (capturing) ImGui::PopStyleColor();
             ImGui::SameLine();
-            if (ImGui::Button("x", ImVec2(clearW, 0)) && s_menu.capture < 0) {
+            clicked = ImGui::Button("x", ImVec2(clearW, 0));
+            if (!readOnly && clicked && s_menu.capture < 0) {
                 s_menu.sel = i;
                 Change(i, -1);
             }
@@ -2528,7 +2779,7 @@ void ValueWidget(int i, float w, float k) {
             ImGui::SetNextItemWidth(w);
             if (ImGui::BeginCombo("##s", v.c_str())) {
                 for (auto& snd : kGrindSounds)
-                    if (ImGui::Selectable(snd.name, snd.moment == cur)) {
+                    if (!readOnly && ImGui::Selectable(snd.name, snd.moment == cur)) {
                         *(uint32_t*)it.value = snd.moment;
                         Game_PlayMoment(snd.moment);
                         s_menu.sel = i;
@@ -2541,14 +2792,15 @@ void ValueWidget(int i, float w, float k) {
         case RESET: {
             bool armed = s_menu.resetArmed == i && Now() - s_menu.resetTime < 3.0;
             if (armed) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.25f, 0.1f, 1.0f));
-            if (ImGui::Button(armed ? "Click again to reset" : "Reset", ImVec2(w * (armed ? 0.75f : 0.4f), 0))) {
+            bool clicked = ImGui::Button(armed ? "Click again to reset" : "Reset", ImVec2(w * (armed ? 0.75f : 0.4f), 0));
+            if (!readOnly && clicked) {
                 s_menu.sel = i;
                 Change(i, +1);
             }
             if (armed) ImGui::PopStyleColor();
             break;
         }
-        case ACTION:
+        case ACTION: {
             if (strcmp(it.key, "CarSource") == 0 && *Physics_Car()) {
                 // A drop-down: Shared, each group, this car's own (left / right still step through them).
                 std::vector<std::string> groups = Physics_Groups();
@@ -2556,7 +2808,7 @@ void ValueWidget(int i, float w, float k) {
                 ImGui::SetNextItemWidth(w);
                 if (ImGui::BeginCombo("##source", v.c_str())) {
                     for (int o = 0; o < (int)groups.size() + 2; o++)
-                        if (ImGui::Selectable(SourceOption(groups, o).c_str(), o == cur)) {
+                        if (!readOnly && ImGui::Selectable(SourceOption(groups, o).c_str(), o == cur)) {
                             s_menu.sel = i;
                             SetSource(i, o);
                         }
@@ -2567,7 +2819,8 @@ void ValueWidget(int i, float w, float k) {
             if (IsPickKey(it.key)) {
                 // < value >
                 for (int d : {-1, +1}) {
-                    if (ImGui::Button(d < 0 ? "<" : ">", ImVec2(w * 0.12f, 0))) {
+                    bool clicked = ImGui::Button(d < 0 ? "<" : ">", ImVec2(w * 0.12f, 0));
+                    if (!readOnly && clicked) {
                         s_menu.sel = i;
                         Change(i, d);
                     }
@@ -2582,7 +2835,8 @@ void ValueWidget(int i, float w, float k) {
                 break;
             }
             if (strcmp(it.key, "GroupCarIn") == 0) {
-                if (Switch("sw", v == "Yes", k)) {
+                bool clicked = Switch("sw", v == "Yes", k);
+                if (!readOnly && clicked) {
                     s_menu.sel = i;
                     Change(i, +1);
                 }
@@ -2596,7 +2850,7 @@ void ValueWidget(int i, float w, float k) {
                 ImGui::TextUnformatted(v.c_str());
                 break;
             }
-            if (strcmp(it.key, "CarInfo") == 0 || strcmp(it.key, "GroupMembers") == 0) {
+            if (strcmp(it.key, "CarInfo") == 0 || strcmp(it.key, "GroupMembers") == 0 || strcmp(it.key, "ExtraStatus") == 0) {
                 ImGui::AlignTextToFramePadding();
                 ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + w);
                 ImGui::TextUnformatted(v.c_str());
@@ -2615,19 +2869,23 @@ void ValueWidget(int i, float w, float k) {
                 ImGui::PopStyleColor();
                 break;
             }
-            if (ImGui::Button(Armed(i) ? "Click again" : "Go", ImVec2(w * 0.4f, 0))) {
+            bool clicked = ImGui::Button(Armed(i) ? "Click again" : "Go", ImVec2(w * 0.4f, 0));
+            if (!readOnly && clicked) {
                 s_menu.sel = i;
                 Change(i, +1);
             }
             break;
-        case LINK:
+        }
+        case LINK: {
             // A link on a page (to a sub-page, or back): opened like a category.
-            if (ImGui::Button(it.section == kMainPage || strncmp(it.label, "<", 1) == 0 ? "< Back" : "Open  >",
-                              ImVec2(w * 0.4f, 0))) {
+            bool clicked = ImGui::Button(it.section == kMainPage || strncmp(it.label, "<", 1) == 0 ? "< Back" : "Open  >",
+                                         ImVec2(w * 0.4f, 0));
+            if (!readOnly && clicked) {
                 s_menu.sel = i;
                 Change(i, +1);
             }
             break;
+        }
         default:
             break;
     }
@@ -2635,8 +2893,10 @@ void ValueWidget(int i, float w, float k) {
     ImGui::PopID();
 }
 
-// The settings of one page (`page` = its PAGE item). `focused`: the page has the selection.
-void DrawPage(int page, bool focused, float k) {
+// The settings of one page (`page` = its PAGE item). `focused`: the page has the selection;
+// `preview`: it is the main page's read-only look at the highlighted category.
+void DrawPage(int page, bool focused, bool preview, float k) {
+    if (preview) ImGui::BeginDisabled();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     float rowH = roundf(ImGui::GetFrameHeight() + 8 * k);
     float fullW = ImGui::GetContentRegionAvail().x;
@@ -2661,7 +2921,7 @@ void DrawPage(int page, bool focused, float k) {
         bool sel = focused && i == s_menu.sel;
         // Clicking anywhere on the row selects it; the value widget sits on top.
         ImGui::SetNextItemAllowOverlap();
-        if (ImGui::InvisibleButton("row", ImVec2(fullW, rowH))) s_menu.sel = i;
+        if (ImGui::InvisibleButton("row", ImVec2(fullW, rowH)) && !preview) s_menu.sel = i;
         bool hovered = ImGui::IsItemHovered();
         if (sel) {
             dl->AddRectFilled(p0, ImVec2(p0.x + fullW, p0.y + rowH), IM_COL32(255, 150, 0, 55), 4 * k);
@@ -2695,12 +2955,12 @@ void DrawPage(int page, bool focused, float k) {
             ImGui::SetCursorScreenPos(b0);
             int click = ImGui::InvisibleButton("reset", ImVec2(s, s), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight)
                             ? (ImGui::IsMouseReleased(ImGuiMouseButton_Right) ? 2 : 1) : 0;
-            if (click) {
+            if (!preview && click) {
                 s_menu.sel = i;
                 bool game = click == 2;
                 if (ResetItem(it, game)) Note(std::string(it.label) + (game ? ": the game's default" : ": back to the mod's default"));
             }
-            bool hot = ImGui::IsItemHovered();
+            bool hot = !preview && ImGui::IsItemHovered();
             if (hot) {
                 std::string tip = "Left click: mod default (" + DefaultText(it).substr(9) + ")";
                 std::string g = GameDefaultText(it);
@@ -2718,11 +2978,12 @@ void DrawPage(int page, bool focused, float k) {
             dl->AddTriangleFilled(ImVec2(tip.x - a, tip.y - a * 0.2f), ImVec2(tip.x + a, tip.y - a * 0.2f), ImVec2(tip.x, tip.y + a), col);
         }
         ImGui::SetCursorScreenPos(ImVec2(p0.x + fullW - valueW - 6 * k, p0.y + (rowH - ImGui::GetFrameHeight()) / 2));
-        ValueWidget(i, valueW, k);
+        ValueWidget(i, valueW, k, preview);
         ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + rowH));
         ImGui::Dummy(ImVec2(0, 0));
         ImGui::PopID();
     }
+    if (preview) ImGui::EndDisabled();
 }
 
 // `text` cut to `w` pixels in `font` at `size`, with an ellipsis ("" if not even that fits).
@@ -3131,7 +3392,7 @@ void DrawMenuImGui(IDirect3DDevice9* dev, int W, int H, float k) {
     // The page.
     ImGui::BeginChild("##page", ImVec2(0, bodyH), ImGuiChildFlags_None, ImGuiWindowFlags_NoNav);
     if (shownPage && !onMain && FreePage(shownPage)) DrawGroupsPage(k);
-    else if (shownPage) DrawPage(shownPage, !onMain, k);
+    else if (shownPage) DrawPage(shownPage, !onMain, onMain, k);
     ImGui::EndChild();
 
     // Footer: what the selected setting does (or the last note), and the controls.
@@ -3245,6 +3506,9 @@ void Ui_Frame() {
     InputSnapshot in = Input_Get();
     // The cockpit's steering wheel turns with the bound wheel (VR mod, also on a flat screen).
     if (float* angle = ExtSetting(VR_WHEELANGLE)) *angle = in.steerBound ? in.wheelDeg : 0.0f;
+    if (float* v = ExtSetting(VR_COCKPITHANDBRAKE)) *v = st.driving ? in.handbrake : 0.0f;
+    if (float* v = ExtSetting(VR_COCKPITSHIFTUP)) *v = (float)(in.shiftUp & 0xFFFF);
+    if (float* v = ExtSetting(VR_COCKPITSHIFTDOWN)) *v = (float)(in.shiftDown & 0xFFFF);
     // VR seat bindings, held: the VR mod moves the seat while they are.
     auto held = [&](int seat) { return (in.seatDown >> seat & 1) ? 1.0f : 0.0f; };
     if (float* v = ExtSetting(VR_SEATRIGHT)) *v = held(SEAT_RIGHT) - held(SEAT_LEFT);

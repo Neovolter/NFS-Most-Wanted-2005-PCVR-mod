@@ -1,4 +1,6 @@
 #include "common.h"
+#include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -98,7 +100,14 @@ static float ReadFloat(const char* sec, const char* key, float def) {
     char buf[64], defs[64];
     snprintf(defs, sizeof(defs), "%g", def);
     GetPrivateProfileStringA(sec, key, defs, buf, sizeof(buf), s_ini);
-    return (float)atof(buf);
+    char* end;
+    errno = 0;
+    double value = strtod(buf, &end);
+    if (end == buf || errno == ERANGE) return def;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end || !isfinite(value)) return def;
+    float result = (float)value;
+    return isfinite(result) ? result : def;
 }
 
 static int ReadInt(const char* sec, const char* key, int def) {

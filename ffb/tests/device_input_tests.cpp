@@ -27,6 +27,13 @@ static HRESULT WINAPI GetProperty(IDirectInputDevice8A*, REFGUID, DIPROPHEADER* 
     range->lMin = -10000; range->lMax = 10000; return DI_OK;
 }
 static HRESULT WINAPI SetFormat(IDirectInputDevice8A*, const DIDATAFORMAT*) { return DI_OK; }
+static int setPropertyCalls;
+static DWORD setPropertyData;
+static HRESULT WINAPI SetProperty(IDirectInputDevice8A*, REFGUID, const DIPROPHEADER* p) {
+    setPropertyCalls++;
+    setPropertyData = p->dwSize >= sizeof(DIPROPDWORD) ? ((const DIPROPDWORD*)p)->dwData : 0;
+    return DI_OK;
+}
 static HRESULT WINAPI GetData(IDirectInputDevice8A*, DWORD stride, DIDEVICEOBJECTDATA* out, DWORD* count, DWORD flags) {
     if (eventAvailable && *count && out) {
         memcpy(out, &realEvent, stride);
@@ -50,7 +57,7 @@ int main() {
     Stub(0x468380, (void*)&InWorld); Stub(0x6E8D20, (void*)&Running);
     *(void**)0x91CAE0 = nullptr;
     void* vt[32] = {};
-    vt[5] = (void*)&GetProperty; vt[9] = (void*)&GetState;
+    vt[5] = (void*)&GetProperty; vt[6] = (void*)&SetProperty; vt[9] = (void*)&GetState;
     vt[10] = (void*)&GetData; vt[11] = (void*)&SetFormat;
     struct Fake { void** vt; } real = {vt};
     DeviceWrap wrapper((IDirectInputDevice8A*)&real);
@@ -110,5 +117,25 @@ int main() {
     g_cfg.gameController = 0;
     wrapper.GetDeviceState(sizeof(out), &out);
     assert(out.pedal == 0); // An unavailable optional axis cannot become phantom input.
+
+    // DirectInput's predefined property tokens are pointer-encoded, not ordinary GUID values.
+    DeviceWrap owned((IDirectInputDevice8A*)&real);
+    owned.ffbDevice = true;
+    DIPROPDWORD prop = {};
+    prop.diph.dwSize = sizeof(prop);
+    prop.diph.dwHeaderSize = sizeof(prop.diph);
+    prop.diph.dwHow = DIPH_DEVICE;
+    prop.dwData = DIPROPAUTOCENTER_ON;
+    int calls = setPropertyCalls;
+    assert(SUCCEEDED(owned.SetProperty(DIPROP_AUTOCENTER, &prop.diph)));
+    assert(setPropertyCalls == calls + 1 && setPropertyData == DIPROPAUTOCENTER_OFF);
+    calls = setPropertyCalls;
+    assert(SUCCEEDED(owned.SetProperty(DIPROP_FFGAIN, &prop.diph)));
+    assert(setPropertyCalls == calls); // Our engine owns the gain.
+
+    auto* stub = new StubEffect(GUID_ConstantForce);
+    DIEFFECT missing = {};
+    assert(stub->GetParameters(&missing, 0) == DIERR_UNSUPPORTED);
+    stub->Release();
     puts("device input tests passed");
 }

@@ -160,7 +160,7 @@ The mod wraps `Direct3DCreate9` (as the `d3d9.dll` proxy, or as an `.asi` by red
 
 For runtimes without a 32-bit version, the same OpenXR code is built as the 64-bit `nfsmw_vr_host.exe`. The game starts it and forwards each frame's calls (wait for the frame, eye poses, submit) over shared memory. The eye textures are D3D9Ex shared handles, which the helper opens directly, so no image is copied through the CPU.
 
-Each frame, the game's scene renderer (`___eDisplayFrame`) runs once per eye. Before each run, the player camera moves to that eye's pose, and the view's matrices are rebuilt with the headset's FOV. Culling, shadows, reflections and post-FX are therefore correct per eye. Everything drawn after the scene (HUD, menus) is redirected to a transparent layer shown as a floating panel. The totaled crash camera is skipped so the view stays in the car.
+Each frame, the game's scene renderer (`___eDisplayFrame`) runs once per eye. Before each run, the player camera moves to that eye's pose, and the view's matrices are rebuilt with the headset's FOV. Culling, shadows, reflections and post-FX are therefore correct per eye. Everything drawn after the scene (HUD, menus) is redirected to a transparent layer shown as a floating panel. `CinematicCameras=1` (the default, also live in F4 > VR) allows the game's third-person crash and pursuit-breaker cameras. Set it to 0 to keep the first-person driving view; refused cinematic slowdowns are then ended so they cannot leave the simulation running slowly.
 
 ## Building
 

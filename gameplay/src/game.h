@@ -33,6 +33,9 @@ void* Game_PlayerInterface(void* handle);
 // Blocks the car's controls while the tuning menu is open. Game thread only.
 void Game_SetMenuOpen(bool open);
 
+// Releases a race hand-back's input block without clearing menu or totaled ownership. Game thread only.
+void Game_ReleaseRaceInputBlock();
+
 // Pops all four of the player's tires on the next engine step (testing). Game thread only.
 void Game_PopTires();
 // Plays a sound moment (game thread), e.g. to preview [Shifter] GrindSound.

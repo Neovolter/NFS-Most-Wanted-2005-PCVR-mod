@@ -3,7 +3,11 @@
 set -e
 cd "$(dirname "$0")"
 export PATH=/c/msys64/mingw32/bin:$PATH
-mkdir -p build
+mkdir -p build build/mingw
+MINGW32=$(g++ -print-file-name=libmingw32.a)
+(cd build/mingw && ar x "$MINGW32" lib32_libmingw32_a-CRT_fp10.o)
+# GCC 16 needs the CRT floating-point object explicitly with the static MinGW runtime.
+CRT_FP=build/mingw/lib32_libmingw32_a-CRT_fp10.o
 # The release this build comes from (git describe: a tag, commits past it, -dirty), shown in F4.
 git -c core.autocrlf=true update-index -q --refresh >/dev/null 2>&1 || true
 VERSION=$(git -c core.autocrlf=true describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -11,7 +15,7 @@ g++ -DMOD_VERSION=\"$VERSION\" -std=c++17 -O2 -Wall -Wno-unused-function -Wno-de
     -shared -static -static-libgcc -static-libstdc++ \
     -o build/dinput8.dll \
     src/dllmain.cpp src/common.cpp src/dinput_wrap.cpp src/ffb_engine.cpp src/ffb_model.cpp src/ffb_effects.cpp src/ffb_device.cpp src/telemetry.cpp \
-    src/dinput8.def -ldxguid -lwinmm -Wl,--enable-stdcall-fixup -Wl,--kill-at -s
+    "$CRT_FP" src/dinput8.def -ldxguid -lwinmm -Wl,--enable-stdcall-fixup -Wl,--kill-at -s
 g++ -std=c++17 -O2 -Wall -m32 -static -static-libgcc -static-libstdc++ \
     -o build/ffbtool.exe tools/ffbtool.cpp -ldinput8 -ldxguid -s
 echo "built build/dinput8.dll build/ffbtool.exe"

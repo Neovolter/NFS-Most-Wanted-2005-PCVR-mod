@@ -1,0 +1,47 @@
+NFS Most Wanted (2005) Merged Immersion Pack (v0.31 Merged)
+============================================================
+
+What is inside this pack?
+-------------------------
+This release combines all unique features and fixes from:
+- cook1e0 v0.30.0 (sharp native VR dashboard renderer, broadcast spectator
+  window, road surface rumble FFB, telemetry panel & VR overlap fix, HUD probe)
+- spinesplitter v0.31 (animated custom driver overlay, animated handbrake &
+  shifter levers, kerb strike FFB detector, shared-vs-HUD telemetry clarity,
+  low-speed contact tyre stability, per-car weight profiles & mirror/cockpit fixes)
+- Your uploaded build (safe collision object pointer checks + cleaned camera code)
+- Additional fixes & speedups:
+  * Combined side-mirror fix (always shows the right side, and MirrorFlip works properly)
+  * Custom driver now renders cleanly even when the in-car dashboard is turned off
+  * Faster custom driver animation & handbrake setup (cached between left & right eyes)
+  * Statically linked Windows binaries (no extra runtime DLLs needed)
+
+
+Which folder should you use?
+----------------------------
+Option A: "asi-plugins" (RECOMMENDED if you use Ultimate ASI Loader + Widescreen Fix)
+1. Make sure Ultimate ASI Loader (dinput8.dll) and NFSMostWanted.WidescreenFix
+   are installed in your game folder (next to speed.exe).
+2. Copy everything inside "asi-plugins\" into your game folder (next to speed.exe):
+   - nfsmw_vr_host.exe, nfsmw_crashdump.exe, ffbtool.exe go next to speed.exe
+   - scripts\nfsmw_vr.asi, scripts\nfsmw_ffb.asi, scripts\nfsmw_gameplay.asi
+     and the .ini.default files go inside the "scripts\" folder.
+   (Your existing .ini settings files will NOT be overwritten.)
+
+Option B: "standalone-dlls" (No ASI Loader required)
+1. Copy everything inside "standalone-dlls\" directly into your game folder
+   next to speed.exe (d3d9.dll, dinput8.dll, dsound.dll, .exe helpers, and .ini files).
+   Note: If you already have Ultimate ASI Loader's dinput8.dll next to speed.exe,
+   use Option A instead so you don't overwrite the loader.
+
+
+First-time setup in game
+------------------------
+- Start speed.exe (v1.3 required).
+- Press F4 while driving to open the in-game menu:
+  * Controls / Gear bindings: bind your wheel, pedals, and H-shifter.
+  * Force feedback: adjust Aligning torque, Kerbs, Road rumble (Surface), Rear slide.
+  * VR: adjust Dashboard, Mirrors, Spectator view and Seat. Custom Animated Driver is optional
+    and needs authorized assets that are not bundled; see drivermod\README.txt.
+- Press Right Shift while driving to toggle the live telemetry overlay.
+- Press F6 (spectator mode), F7 (horizon leveling), F8 (recenter VR view).

@@ -252,19 +252,38 @@ void HideSongBanner() {
 // is run here as soon as the player presses a pedal or steers, and kHandBackAfter after GO at
 // the latest. A car the AI takes over later (a finished race) is left alone.
 // Every step of the hand-over is logged.
+#ifdef NFSMW_GAMEPLAY_TEST
+extern uintptr_t kBecomeAiCar;
+#else
 constexpr uintptr_t kBecomeAiCar = 0x640120;          // EBecomeAiCar's handler (its destructor), thiscall
+#endif
 constexpr uintptr_t kCallBecomeAiCar = 0x643A73;
+#ifdef NFSMW_GAMEPLAY_TEST
+extern uintptr_t kBecomePlayerCar;
+#else
 constexpr uintptr_t kBecomePlayerCar = 0x640250;      // EBecomePlayerCar's handler, thiscall; reads nothing of the event
+#endif
 constexpr uintptr_t kCallBecomePlayerCar = 0x643AA3;
+#ifdef NFSMW_GAMEPLAY_TEST
+extern uintptr_t kCountdownDoneMsg;
+#else
 constexpr uintptr_t kCountdownDoneMsg = 0x567970;     // MCountdownDone::MCountdownDone(), thiscall
+#endif
 constexpr uintptr_t kCallsCountdownDone[] = {0x567A94, 0x567CBE};   // the HUD countdown at GO (two clocks)
 constexpr uintptr_t kStartRaceTimers = 0x604EF0;      // Lua Game.StartRaceTimers, cdecl
 constexpr uintptr_t kForceAIControl = 0x6123B0;       // Lua Game.ForceAIControl(player), cdecl
 constexpr uintptr_t kClearAIControl = 0x612420;       // Lua Game.ClearAIControl(player), cdecl
 constexpr uintptr_t kIHumanAIHandle = 0x403770;       // IHumanAI::_IHandle; vtbl+0xC GetAiControl, +0x10 SetAiControl
-constexpr uintptr_t kIInputPlayerHandle = 0x403F80;   // IInputPlayer::_IHandle; vtbl+4 BlockInput(bool), +8 IsBlocked
+#ifdef NFSMW_GAMEPLAY_TEST
+extern uintptr_t kSimTime;
+#else
 constexpr uintptr_t kSimTime = 0x9885D8;              // float: game time (Sim::GetTime), stops while paused
+#endif
+#ifdef NFSMW_GAMEPLAY_TEST
+extern uintptr_t kRaceStatus;
+#else
 constexpr uintptr_t kRaceStatus = 0x91E000;           // GRaceStatus*: +0x1960 mPlayMode (0 = roaming)
+#endif
 constexpr float kHandBackAfter = 3.0f;                // seconds after GO at the latest
 constexpr float kHandBackUntil = 30.0f;               // no hand-back once GO is this old (the step wasn't running)
 constexpr float kAiAroundGo = 2.0f;                   // AI take-over this close to GO is the race start's
@@ -311,7 +330,7 @@ void NoteGo(const char* by) {
 
 void __fastcall Hook_BecomeAiCar(void* ev, void* edx) {
     Log("race start: EBecomeAiCar at %.2f (%s): the AI drives the player's car", SimTime(), RaceState());
-    s_start.goAt = -1;
+    if (s_start.goAt >= 0.0f && SimTime() < s_start.goAt) s_start.goAt = -1;
     ((void(__fastcall*)(void*, void*))kBecomeAiCar)(ev, edx);
 }
 
@@ -369,12 +388,7 @@ void HandBackToPlayer(void* ai, const char* who) {
     uint8_t event[16] = {};
     ((void(__fastcall*)(void*, void*))kBecomePlayerCar)(event, nullptr);
     if (AiControl(ai)) Log("%s: the car is still AI-driven (game mode flag set?)", who);
-    // The player's input left blocked would keep the car still: unblocked too (vtbl+4 BlockInput, +8 IsBlocked).
-    void* input = Game_PlayerInterface((void*)kIInputPlayerHandle);
-    if (input && ((bool(__fastcall*)(void*, void*))(*(void***)input)[2])(input, nullptr)) {
-        Log("%s: the player's input was blocked, unblocked", who);
-        ((void(__fastcall*)(void*, void*, bool))(*(void***)input)[1])(input, nullptr, false);
-    }
+    Game_ReleaseRaceInputBlock();
 }
 
 // See kFreeAiGrace.
@@ -407,7 +421,11 @@ void Flow_PlayerStep() {
         Log("race start: the player's car %s at %.2f (%s)", on ? "AI-driven" : "under your control", now, RaceState());
     }
     if (ai) FreeRoamHandBack(ai, on, now);
-    if (!on || s_start.goAt < 0) return;
+    if (!on) {
+        s_start.goAt = -1;
+        return;
+    }
+    if (s_start.goAt < 0) return;
     if (s_start.aiSince > s_start.goAt + kAiAroundGo) {   // the AI took over well after GO: a finished race
         s_start.goAt = -1;
         return;

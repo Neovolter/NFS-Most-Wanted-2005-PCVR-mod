@@ -47,6 +47,7 @@ void ReleaseQueries() {
         if (q) q->Release(), q = nullptr;
     if (s.disjoint) s.disjoint->Release(), s.disjoint = nullptr;
     if (s.freq) s.freq->Release(), s.freq = nullptr;
+    for (bool& issued : s.issued) issued = false;
 }
 
 bool CreateQueries() {
@@ -56,10 +57,13 @@ bool CreateQueries() {
            SUCCEEDED(s.dev->CreateQuery(D3DQUERYTYPE_TIMESTAMPFREQ, &s.freq));
 }
 
-void Stamp(int i) {
-    if (!s.ts[i]) return;
-    s.ts[i]->Issue(D3DISSUE_END);
+bool Stamp(int i) {
+    if (!s.ts[i] || FAILED(s.ts[i]->Issue(D3DISSUE_END))) {
+        s.issued[i] = false;
+        return false;
+    }
     s.issued[i] = true;
+    return true;
 }
 
 DWORD WINAPI WriteCsv(LPVOID p) {
@@ -113,6 +117,15 @@ void Finish() {
 
 }  // namespace
 
+void Trace_Reset() {
+    // A Reset invalidates every query and the device pointer. Discard the partial trace (its GPU
+    // window cannot continue), but retain the rows allocation for the next recording.
+    s.on = false;
+    s.dev = nullptr;
+    s.cur = Row{};
+    ReleaseQueries();
+}
+
 void Trace_KeyCheck(int vk, IDirect3DDevice9* dev) {
     static bool down;
     bool now = vk > 0 && vk < 256 && (GetAsyncKeyState(vk) & 0x8001) != 0;
@@ -152,14 +165,21 @@ void Trace_EyeEnd(int eye, double cpuSeconds, unsigned draws) {
 
 void Trace_BeforeGpuWait() {
     if (!s.on) return;
-    Stamp(TS_FRAME_END);
-    if (s.disjoint) s.disjoint->Issue(D3DISSUE_END);
-    if (s.freq) s.freq->Issue(D3DISSUE_END);
+    bool ok = Stamp(TS_FRAME_END);
+    if (s.disjoint) ok = SUCCEEDED(s.disjoint->Issue(D3DISSUE_END)) && ok;
+    if (s.freq) ok = SUCCEEDED(s.freq->Issue(D3DISSUE_END)) && ok;
+    if (!ok) ReleaseQueries();   // do not read a partially issued/stale timestamp window
 }
 
-void Trace_AfterGpuWait() {
+void Trace_AfterGpuWait(bool gpuReady) {
     if (!s.on) return;
     s.cur.gpuEye[0] = s.cur.gpuEye[1] = s.cur.gpuFrame = -1;
+    if (!gpuReady) {
+        // The shared-texture hand-off did not happen. Keep CPU tracing, but none of these
+        // device-owned queries can be trusted or reused for a later frame.
+        ReleaseQueries();
+        return;
+    }
     UINT64 f = 0, v[TS_COUNT] = {};
     BOOL bad = TRUE;
     bool ok = s.freq && s.disjoint && s.freq->GetData(&f, sizeof(f), 0) == S_OK && f > 0 &&

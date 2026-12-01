@@ -14,5 +14,8 @@ struct IDirect3DDevice9;
 void Telemetry_Frame(bool driving);
 // The panel is to be drawn this frame.
 bool Telemetry_Shown();
+// Diagnostic collection/writes are opt-in and only active with the live panel visible.
+// This does not gate the car samples used to draw the panel.
+inline bool PhysicsLogEnabled(int logging, bool shown) { return logging != 0 && shown; }
 // Draws the panel into the current render target, w x h. Game thread.
 void Telemetry_Draw(IDirect3DDevice9* dev, int w, int h);

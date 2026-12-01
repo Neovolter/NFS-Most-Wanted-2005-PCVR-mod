@@ -141,6 +141,8 @@
 // [Physics] values apply to every car without one.
 #include "common.h"
 #include "physics.h"
+#include "telemetry.h"
+#include "low_speed_tyres.h"
 #include "game.h"
 #include "input.h"
 #include "inisave.h"
@@ -170,6 +172,13 @@ constexpr int kBlownTireLen = 0x2C;
 constexpr int kSR_Tranny = 0xDC;                    // SuspensionRacer: transmission layout (+0x70 TORQUE_SPLIT)
 constexpr int kTR_TorqueSplit = 0x70;
 constexpr int kRB_Specs = 0x84;                     // RigidBody: rigidbodyspecs layout (+0xF0 GRAVITY)
+constexpr uintptr_t kSlotsWorldModify[] = {0x8AC96C, 0x8ACBDC, 0x8ACE14, 0x8AD264};
+constexpr uintptr_t kWorldModify = 0x68BD60;      // thiscall (SimSurface&, Plane&, Moment&)
+constexpr int kRBV_WorldModifySlot = 15;
+constexpr uintptr_t kRBVehicleVtables[] = {
+    kSlotsWorldModify[0] - kRBV_WorldModifySlot * 4, kSlotsWorldModify[1] - kRBV_WorldModifySlot * 4,
+    kSlotsWorldModify[2] - kRBV_WorldModifySlot * 4, kSlotsWorldModify[3] - kRBV_WorldModifySlot * 4,
+};
 // RigidBody::mData (**(rb + 0x78)), RigidBody::Volatile, as OnBeginFrame (0x6A7050) and
 // DoIntegration (0x6978F0) use it: position, linear and angular velocity (y up).
 constexpr int kRB_Data = 0x78;
@@ -323,6 +332,13 @@ bool CaptureTables() {
 
 // The player's ISuspension / IRigidBody interfaces, to recognise their objects.
 bool Owns(uint8_t* obj, void* iface) { return iface && (uint8_t*)iface >= obj && (uint8_t*)iface < obj + 0x300; }
+
+bool IsVehicleBody(uint8_t* rb) {
+    uintptr_t vtbl = Field<uintptr_t>(rb, 0);
+    for (uintptr_t vehicle : kRBVehicleVtables)
+        if (vtbl == vehicle) return true;
+    return false;
+}
 
 // Saved values while the player's suspension simulates.
 bool Plausible(uintptr_t p);
@@ -664,7 +680,7 @@ typedef float(__thiscall* ComputeLateralForce_t)(void* tire, float load, float a
 // loose surfaces.
 float Curve(int i, uint8_t* tire, float a) {
     float peak = g_cfg.tyrePeakAngle;
-    float f = 1.0f - (1.0f - g_cfg.tyreSlideGrip) * Smoothstep(peak, 3.0f * peak, a) * Smoothstep(2.0f, 5.0f, s_playerSpeed);
+    float f = 1.0f - (1.0f - g_cfg.tyreSlideGrip) * Smoothstep(peak, 3.0f * peak, a) * low_speed_tyres::Share(s_playerSpeed);
     if (f < 1.0f && LooseSurface(i, tire)) f = 1.0f;
     return f;
 }
@@ -676,7 +692,9 @@ float Curve(int i, uint8_t* tire, float a) {
 // limit, times the curve; a wheel that spins or locks slides on the grip limit times TyreSlideGrip
 // along its skid instead, so its side force is that times the sideways share of the skid (the
 // lateral speed from the slip angle and the ground speed along the wheel, as in Circle).
+// Keep the game's contact force below 2 m/s; blend the replacement in by 5 m/s.
 void TyreCurve(int i, uint8_t* tire) {
+    if (low_speed_tyres::Share(s_playerSpeed) == 0.0f) return;
     float& side = Field<float>(tire, kTire_SideForce);
     float turns = Field<float>(tire, kTire_SlipAngle);
     float a = fabsf(turns) * 360.0f;
@@ -684,7 +702,7 @@ void TyreCurve(int i, uint8_t* tire) {
     if (a > 90.0f) a = 180.0f - a;           // rolling backwards
     float f = Curve(i, tire, a);
     bool sliding = !(s_traction[i] >= 1.0f) || Field<uint8_t>(tire, kTire_Locked);
-    bool log = g_cfg.logPhysics && s_playerSpeed > 5.0f;
+    bool log = PhysicsLogEnabled(g_cfg.logPhysics, Telemetry_Shown()) && s_playerSpeed > 5.0f;
     float budget = s_budget[i], grip = 0.0f, kept = 1.0f;
     if (sliding || log)
         grip = fabsf(((ComputeLateralForce_t)kComputeLateralForce)(tire, Field<float>(tire, kTire_Load), fabsf(turns)) *
@@ -701,7 +719,7 @@ void TyreCurve(int i, uint8_t* tire) {
             want = curve + (slide - curve) * spin;
             if (curve > 1.0f) kept = want / curve;
         }
-        side = turns > 0.0f ? -want : want;
+        side = low_speed_tyres::Blend(side, turns > 0.0f ? -want : want, s_playerSpeed);
     } else {
         side *= f;
     }
@@ -722,8 +740,10 @@ void TyreCurve(int i, uint8_t* tire) {
 // along the wheel, angular velocity * radius - the slip), and room is at least that, so a car
 // sliding further sideways gets side grip back and a power slide can be held. FrictionCircle up to
 // 1 blends room from 1 (0) to all of it (1); above 1 the drive torque counts that many times over
-// (an exaggeration, for testing).
+// (an exaggeration, for testing). The additional cut fades in from 2 to 5 m/s so
+// drive torque alone cannot remove the game's lateral support while almost stationary.
 float Circle(int i, uint8_t* tire) {
+    if (low_speed_tyres::Share(s_playerSpeed) == 0.0f) return 1.0f;
     float budget = s_budget[i], radius = Field<float>(tire, kTire_Radius);
     if (!(budget > 0.0f) || !(radius > 0.0f)) return 1.0f;
     float slip = Field<float>(tire, kTire_Slip);
@@ -746,7 +766,7 @@ float Circle(int i, uint8_t* tire) {
     }
     float cap = budget * (1.0f - std::min(k, 1.0f) * (1.0f - room));
     float side = fabsf(Field<float>(tire, kTire_SideForce));
-    float f = side > cap ? cap / side : 1.0f;
+    float f = low_speed_tyres::Blend(1.0f, side > cap ? cap / side : 1.0f, s_playerSpeed);
     CircleStats& c = s_circle[i >= 2];
     c.steps++, c.use += std::min(u, 9.0f), c.keep += f;
     c.useMax = std::max(c.useMax, u);
@@ -758,6 +778,7 @@ float Circle(int i, uint8_t* tire) {
 // factor returned.
 // The tie of a player's tyre's wheel to the road for this step's spin: the game's (its traction,
 // final by now), or while the engine drives it past the limit traction^(1 + 15 * WheelspinInSlides).
+// The extra amplification fades in with ground speed, never with spinning-wheel speed.
 void WheelTie(int i, uint8_t* tire) {
     float t = Field<float>(tire, kTire_GripUsed);
     s_wheelTie[i] = t;
@@ -765,9 +786,9 @@ void WheelTie(int i, uint8_t* tire) {
     float wheel = Field<float>(tire, kTire_AngVel) * Field<float>(tire, kTire_Radius);
     float torque = Field<float>(tire, kTire_DriveTorque);
     if (!(torque * wheel > 0.0f)) return;    // not driven, or engine braking
-    float tie = powf(t, 1.0f + 15.0f * g_cfg.slideWheelspin);
+    float tie = low_speed_tyres::WheelTie(t, g_cfg.slideWheelspin, s_playerSpeed);
     s_wheelTie[i] = tie;
-    if (g_cfg.logPhysics && s_playerSpeed > 5.0f) {
+    if (PhysicsLogEnabled(g_cfg.logPhysics, Telemetry_Shown()) && s_playerSpeed > 5.0f) {
         CurveStats& s = s_curve[i >= 2];
         s.freed++, s.tie += t, s.ourTie += tie, s.slip += fabsf(Field<float>(tire, kTire_Slip));
     }
@@ -815,7 +836,7 @@ void SampleBody(const uint8_t* state, uint8_t* layout, float game) {
     memcpy(c.vel, state + kSt_LinearVel, sizeof(c.vel));
     c.mass = *(const float*)(state + kSt_Mass);
     float speed = *(const float*)(state + kSt_Speed);
-    float shape = speed / (g_cfg.downforceMatch / 3.6f);
+    float shape = g_cfg.downforceSquared ? speed / (g_cfg.downforceMatch / 3.6f) : 1.0f;
     c.downforce = g_cfg.physics ? game * g_cfg.downforce * shape : game;
     c.aeroFront = Clamp(Field<float>(layout, kChL_AeroCg) * 0.01f, 0.0f, 1.0f);
     float bias = Field<float>(layout, kChL_WeightBias) * 0.01f;
@@ -825,7 +846,7 @@ void SampleBody(const uint8_t* state, uint8_t* layout, float game) {
 
 // The game's own aerodynamics, then for the player's car the difference between the game's own
 // downforce (as DoAerodynamics computes it) and [Physics] Downforce times it, times
-// speed / DownforceMatchSpeed, at the same point.
+// speed / DownforceMatchSpeed with DownforceSquared, at the same point.
 void __fastcall Hook_DoAerodynamics(uint8_t* chassis, void*, const uint8_t* state, float drag, float aero, float frontZ,
                                     float rearZ, const uint8_t* tunings) {
     ((DoAerodynamics_t)kDoAerodynamics)(chassis, state, drag, aero, frontZ, rearZ, tunings);
@@ -851,10 +872,11 @@ void __fastcall Hook_DoAerodynamics(uint8_t* chassis, void*, const uint8_t* stat
     if (logged != chassis && mass > 1.0f) {
         logged = chassis;
         float game = kAeroRefSpeed * coef * 2000.0f * (1.0f + 0.25f * tuning);
-        float ours = game * g_cfg.downforce * kAeroRefSpeed / (g_cfg.downforceMatch / 3.6f);
+        float ours = game * g_cfg.downforce * (g_cfg.downforceSquared ? kAeroRefSpeed / (g_cfg.downforceMatch / 3.6f) : 1.0f);
         Log("physics: aero: the game's downforce at 300 km/h is %.0f%% of the car's weight, linear in speed "
-            "(AERO_COEFFICIENT %.4f, AERO_CG %.0f%%, tuning %+.0f, mass %.0f kg); Downforce %.2f makes it %.0f%% (with the speed squared)",
-            game / (mass * 9.81f) * 100.0f, coef, aeroCg, tuning, mass, g_cfg.downforce, ours / (mass * 9.81f) * 100.0f);
+            "(AERO_COEFFICIENT %.4f, AERO_CG %.0f%%, tuning %+.0f, mass %.0f kg); Downforce %.2f%s makes it %.0f%%",
+            game / (mass * 9.81f) * 100.0f, coef, aeroCg, tuning, mass, g_cfg.downforce,
+            g_cfg.downforceSquared ? " (with the speed squared)" : "", ours / (mass * 9.81f) * 100.0f);
     }
     s_diag.gameForce = s_diag.extraForce = 0.0f;
     if (aero <= 0.0f || mass <= 1.0f || speed < 1.0f) return;
@@ -863,7 +885,8 @@ void __fastcall Hook_DoAerodynamics(uint8_t* chassis, void*, const uint8_t* stat
     if (game <= 0.0f) return;
     s_diag.gameForce = game;
     float downforce = g_cfg.downforce;
-    float shape = speed / (g_cfg.downforceMatch / 3.6f);
+    if (downforce == 1.0f && !g_cfg.downforceSquared) return;
+    float shape = g_cfg.downforceSquared ? speed / (g_cfg.downforceMatch / 3.6f) : 1.0f;
     float f = (downforce * shape - 1.0f) * game;   // + more down, - less (below 0 Downforce: lift)
     s_diag.extraForce = f;
     // At the game's aero point: the car's centre of gravity, moved along it by AERO_CG between the
@@ -1079,7 +1102,7 @@ void Aids(uint8_t* susp, uint8_t* iface, float dT) {
     s_aid.tcActive = s_aid.tcGas < 0.97f;
     if (s_aid.tcActive) s_aid.tcSince = Now();
     static double lastLog;
-    if ((g_cfg.logInputs || g_cfg.logPhysics) && (absNow || s_aid.tcActive) && Now() - lastLog > 0.5) {
+    if ((g_cfg.logInputs || PhysicsLogEnabled(g_cfg.logPhysics, Telemetry_Shown())) && (absNow || s_aid.tcActive) && Now() - lastLog > 0.5) {
         lastLog = Now();
         Log("physics: aids: ABS %s (lock %.2f, brake x%.2f %.2f %.2f %.2f) TC %s (spin %.1f m/s, throttle x%.2f) speed %.1f",
             absNow ? "active" : "-", lockMax, s_aid.absMul[0], s_aid.absMul[1], s_aid.absMul[2], s_aid.absMul[3],
@@ -1143,7 +1166,8 @@ void Diagnostics(uint8_t* rb) {
         warnedCar = rb;
         Log("physics: the player's car moves but its suspension steps don't reach the mod: no physics settings on it");
     }
-    if (g_cfg.logPhysics && s_playerSpeed > 5.0f)
+    const bool logPhys = PhysicsLogEnabled(g_cfg.logPhysics, Telemetry_Shown());
+    if (logPhys && s_playerSpeed > 5.0f)
         Log("physics: %3.0f km/h: suspension %d steps (%d with the mod's values), aero %d; downforce %.0f%% of the "
             "weight (the game's %.0f%%)",
             s_playerSpeed * 3.6f, s_diag.suspSteps, s_diag.suspCustom, s_diag.aeroSteps,
@@ -1151,19 +1175,19 @@ void Diagnostics(uint8_t* rb) {
             s_diag.weight > 0 ? s_diag.gameForce / s_diag.weight * 100.0f : 0.0f);
     for (int a = 0; a < 2; a++) {
         const CircleStats& c = s_circle[a];
-        if (!g_cfg.logPhysics || c.steps == 0) continue;
+        if (!logPhys || c.steps == 0) continue;
         float n = (float)c.steps;
         Log("physics:   %s driven (%d tyre steps, throttle %.2f): drive torque %.0f%% of the grip (up to %.0f%%); "
             "side force held to the friction circle %.0f%% of the steps, kept x%.2f",
             a ? "rear" : "front", c.steps, s_gas, c.use / n * 100.0f, c.useMax * 100.0f, c.held / n * 100.0f, c.keep / n);
     }
-    if (g_cfg.logPhysics && s_playerSpeed > 5.0f && g_cfg.loadSensitivity > 0.0f)
+    if (logPhys && s_playerSpeed > 5.0f && g_cfg.loadSensitivity > 0.0f)
         Log("physics:   tyres FL FR RL RR: load %.2f %.2f %.2f %.2f of static, grip limit x%.2f %.2f %.2f %.2f",
             s_lsRatio[0], s_lsRatio[1], s_lsRatio[2], s_lsRatio[3], s_lsFactor[0], s_lsFactor[1], s_lsFactor[2],
             s_lsFactor[3]);
     for (int a = 0; a < 2; a++) {
         const CurveStats& s = s_curve[a];
-        if (!g_cfg.logPhysics || s.steps == 0) continue;
+        if (!logPhys || s.steps == 0) continue;
         float n = (float)s.steps;
         Log("physics:   %s tyre curve (%d tyre steps, %.0f%% sliding model): slip angle %.1f deg (up to %.0f), curve "
             "x%.2f (down to x%.2f), the game's side force %.2f of the grip limit; spinning or locked wheels x%.2f of it",
@@ -1190,7 +1214,8 @@ void __fastcall Hook_RBBeginFrame(uint8_t* rb, void*, float dT) {
     }
     float k = g_cfg.gravity;
     uint8_t* specs = Field<uint8_t*>(rb, kRB_Specs);
-    if (!g_cfg.physics || k == 1.0f || !specs || !(g_cfg.gravityAll ? Game_PlayerInterface(nullptr) != nullptr : player)) {
+    bool gravityTarget = player || (g_cfg.gravityAll && Game_PlayerInterface(nullptr) && IsVehicleBody(rb));
+    if (!g_cfg.physics || k == 1.0f || !specs || !gravityTarget) {
         s_origRB(rb, dT);
     } else {
         float& gravity = Field<float>(specs, 0xF0);
@@ -1308,6 +1333,17 @@ std::string Lower(std::string s) {
     return s;
 }
 
+template <class F> void ForEachIniString(const char* data, size_t size, F&& visit) {
+    size_t offset = 0;
+    while (offset < size && data[offset]) {
+        size_t end = offset;
+        while (end < size && data[end]) ++end;
+        if (end == size) break;
+        visit(data + offset);
+        offset = end + 1;
+    }
+}
+
 void ReadGroups() {
     static bool read;
     if (read) return;
@@ -1316,7 +1352,7 @@ void ReadGroups() {
     std::vector<char> names(65536), cars(8192);
     std::vector<IniWrite> stale;   // [Car.<name>] sections that only followed a preset
     DWORD n = GetPrivateProfileSectionNamesA(names.data(), (DWORD)names.size(), IniPath());
-    for (const char* sec = names.data(); sec < names.data() + n && *sec; sec += strlen(sec) + 1) {
+    ForEachIniString(names.data(), std::min<size_t>(n, names.size()), [&](const char* sec) {
         if (_strnicmp(sec, "Car.", 4) == 0 && sec[4]) {
             // A section with a Preset= link is from before groups: its values were a copy the preset
             // replaced, never the car's own (the car drives on its group or the shared settings), and
@@ -1326,9 +1362,9 @@ void ReadGroups() {
                 s_ownCars.push_back(Lower(sec + 4));
             else
                 stale.push_back({IniPath(), sec, "", ""});
-            continue;
+            return;
         }
-        if (_strnicmp(sec, "Group.", 6) != 0 || !sec[6]) continue;
+        if (_strnicmp(sec, "Group.", 6) != 0 || !sec[6]) return;
         Group g;
         g.name = sec + 6;
         GetPrivateProfileStringA(sec, "Cars", "", cars.data(), (DWORD)cars.size(), IniPath());
@@ -1343,11 +1379,14 @@ void ReadGroups() {
             a = b + 1;
         }
         char buf[64];
-        for (int i = 0; i < kNumPerCar; i++)
-            if (GetPrivateProfileStringA(sec, kPerCar[i].key, "", buf, sizeof(buf), IniPath()) > 0)
-                g.value[i] = Clamp((float)atof(buf), kPerCar[i].lo, kPerCar[i].hi), g.has[i] = true;
+        for (int i = 0; i < kNumPerCar; i++) {
+            if (GetPrivateProfileStringA(sec, kPerCar[i].key, "", buf, sizeof(buf), IniPath()) == 0) continue;
+            float value = ParseFloat(buf, std::numeric_limits<float>::quiet_NaN());
+            if (!isfinite(value)) continue;
+            g.value[i] = Clamp(value, kPerCar[i].lo, kPerCar[i].hi), g.has[i] = true;
+        }
         s_groups.push_back(g);
-    }
+    });
     // An ini from before groups (an update keeps the player's ini): the premade ones are added,
     // once ([Physics] PremadeGroups marks it, so groups deleted later stay deleted). A car with its
     // own settings in one keeps them: its own section goes first.
@@ -1445,9 +1484,11 @@ void ApplyGroup(const Group& g) {
 void ReadValues(const std::string& section) {
     IniSave_Flush();
     char buf[64];
-    for (const PerCar& p : kPerCar)
-        if (GetPrivateProfileStringA(section.c_str(), p.key, "", buf, sizeof(buf), IniPath()) > 0)
-            g_cfg.*p.field = Clamp((float)atof(buf), p.lo, p.hi);
+    for (const PerCar& p : kPerCar) {
+        if (GetPrivateProfileStringA(section.c_str(), p.key, "", buf, sizeof(buf), IniPath()) == 0) continue;
+        float value = ParseFloat(buf, std::numeric_limits<float>::quiet_NaN());
+        if (isfinite(value)) g_cfg.*p.field = Clamp(value, p.lo, p.hi);
+    }
 }
 
 void Character() {
@@ -1481,6 +1522,10 @@ void Physics_EraseOldKeys(std::vector<IniWrite>* writes) {
 }
 
 float Physics_EngineSmokeBack() {
+    return g_cfg.engineSmokeBack;
+}
+
+float Physics_DefaultEngineSmokeBack() {
     // The game's car names (its CARS folders). The 911s and the Clio V6 have it at the back, the
     // others in the middle, behind the seats.
     static const struct { const char* car; float back; } kBehind[] = {
@@ -1501,11 +1546,21 @@ bool Physics_IsPerCar(const void* value) {
 void Physics_SetCar(const char* name) {
     std::string car = name ? name : "";
     if (car == pc.car) return;
+    // Keep a change with the old car even if the menu has not saved yet.
+    static float loadedSmoke = 0.0f;
+    if (!pc.car.empty() && g_cfg.engineSmokeBack != loadedSmoke)
+        IniSave_Queue({{IniPath(), "Smoke." + pc.car, "Back", std::to_string(g_cfg.engineSmokeBack)}});
     IniSave_Flush();   // the last car's section written before this one's is read
     ReadGroups();
     if (Shared()) StoreGlobal();
     SyncGroup();
     pc.car = car;
+    char smoke[64];
+    std::string smokeSection = "Smoke." + car;
+    GetPrivateProfileStringA(smokeSection.c_str(), "Back", "", smoke, sizeof(smoke), IniPath());
+    float smokeBack = ParseFloat(smoke, std::numeric_limits<float>::quiet_NaN());
+    g_cfg.engineSmokeBack = isfinite(smokeBack) ? Clamp(smokeBack, -5.0f, 5.0f) : Physics_DefaultEngineSmokeBack();
+    loadedSmoke = g_cfg.engineSmokeBack;
     pc.group.clear();
     std::string section = "Car." + car;
     char buf[64];
@@ -1664,10 +1719,10 @@ const char* Physics_RenameGroup(const std::string& from, const std::string& to) 
     std::vector<char> text(16384);
     DWORD len = GetPrivateProfileSectionA(("Group." + g->name).c_str(), text.data(), (DWORD)text.size(), IniPath());
     std::vector<IniWrite> w;
-    for (const char* kv = text.data(); kv < text.data() + len && *kv; kv += strlen(kv) + 1) {
+    ForEachIniString(text.data(), std::min<size_t>(len, text.size()), [&](const char* kv) {
         const char* eq = strchr(kv, '=');
         if (eq) w.push_back({IniPath(), "Group." + n, std::string(kv, eq - kv), eq + 1});
-    }
+    });
     w.push_back({IniPath(), "Group." + g->name, "", ""});
     IniSave_Queue(w);
     Log("physics: group %s renamed to %s", g->name.c_str(), n.c_str());
@@ -1784,9 +1839,11 @@ std::string Physics_ExportCar(const std::string& car) {
         IniSave_Flush();
         char buf[64];
         std::string section = "Car." + car;
-        for (int i = 0; i < kNumPerCar; i++)
-            v[i] = GetPrivateProfileStringA(section.c_str(), kPerCar[i].key, "", buf, sizeof(buf), IniPath()) > 0
-                       ? Clamp((float)atof(buf), kPerCar[i].lo, kPerCar[i].hi) : SharedValue(i);
+        for (int i = 0; i < kNumPerCar; i++) {
+            float value = GetPrivateProfileStringA(section.c_str(), kPerCar[i].key, "", buf, sizeof(buf), IniPath()) > 0
+                              ? ParseFloat(buf, std::numeric_limits<float>::quiet_NaN()) : std::numeric_limits<float>::quiet_NaN();
+            v[i] = isfinite(value) ? Clamp(value, kPerCar[i].lo, kPerCar[i].hi) : SharedValue(i);
+        }
     }
     return WriteProfile("Car", Lower(car), v, nullptr);
 }
@@ -1837,9 +1894,12 @@ std::string Physics_ImportProfile(const std::string& file) {
     // Its values (one missing in the file keeps the value it falls back to here).
     float v[kNumPerCar];
     bool has[kNumPerCar] = {};
-    for (int i = 0; i < kNumPerCar; i++)
-        if (GetPrivateProfileStringA("Values", kPerCar[i].key, "", buf, sizeof(buf), path.c_str()) > 0)
-            v[i] = Clamp((float)atof(buf), kPerCar[i].lo, kPerCar[i].hi), has[i] = true;
+    for (int i = 0; i < kNumPerCar; i++) {
+        if (GetPrivateProfileStringA("Values", kPerCar[i].key, "", buf, sizeof(buf), path.c_str()) == 0) continue;
+        float value = ParseFloat(buf, std::numeric_limits<float>::quiet_NaN());
+        if (!isfinite(value)) continue;
+        v[i] = Clamp(value, kPerCar[i].lo, kPerCar[i].hi), has[i] = true;
+    }
     if (_stricmp(kind, "Car") == 0) {
         // The car's own settings, as its [Car.<name>] section.
         std::string car = Lower(name), section = "Car." + car;
@@ -1953,8 +2013,6 @@ void __fastcall Hook_PerfectLaunch(uint8_t* vehicle, void* edx) {
 // head-on hit (Tweak_HeadOnDot) fully inelastic. After it, the player's car keeps [Physics]
 // WallBounce of the elasticity on every wall hit: at 0 it slides along or stops at the wall instead
 // of springing off. The friction, the spin from the hit and the collision reports stay the game's.
-constexpr uintptr_t kSlotsWorldModify[] = {0x8AC96C, 0x8ACBDC, 0x8ACE14, 0x8AD264};
-constexpr uintptr_t kWorldModify = 0x68BD60;      // thiscall (SimSurface&, Plane&, Moment&)
 constexpr int kMo_Elasticity = 0x10C;
 constexpr int kRBV_Behavior = 0x48;                // RBVehicle: its Behavior (vtable +4: GetOwner)
 
@@ -1967,7 +2025,7 @@ void __fastcall Hook_WorldModify(uint8_t* self, void*, const void* surface, cons
     if (!Plausible((uintptr_t)owner) || !((bool(__thiscall*)(void*))(*(uintptr_t**)owner)[9])(owner)) return;
     float& e = Field<float>(moment, kMo_Elasticity);
     static int logged;
-    if (g_cfg.logPhysics && logged < 5 && e > 0.0f) {
+    if (PhysicsLogEnabled(g_cfg.logPhysics, Telemetry_Shown()) && logged < 5 && e > 0.0f) {
         logged++;
         Log("physics: wall hit: the game's bounce %.2f, kept %.2f", e, e * g_cfg.wallBounce);
     }
@@ -2026,7 +2084,8 @@ void Physics_Install() {
         Log("physics: unexpected tyre code, no load sensitivity");
     }
     if (RetargetCall(kCallDoAero, kDoAerodynamics, (void*)&Hook_DoAerodynamics))
-        Log("physics: downforce ready (%.2f x the game's, with the speed squared)", g_cfg.downforce);
+        Log("physics: downforce ready (%.2f x the game's%s)", g_cfg.downforce,
+            g_cfg.downforceSquared ? ", with the speed squared" : "");
     else
         Log("physics: unexpected suspension code, no aero setting");
     int slots = 0;

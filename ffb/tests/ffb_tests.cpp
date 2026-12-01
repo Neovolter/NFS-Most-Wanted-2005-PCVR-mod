@@ -5,6 +5,7 @@
 #include "../src/ffb_device.cpp"
 #include "../src/ffb_model.cpp"
 #include "../src/ffb_effects.cpp"
+#include "../src/kerb_detector.h"
 #include "../src/ffb_engine.cpp"
 #include <assert.h>
 #include <stdio.h>
@@ -26,7 +27,7 @@ struct FakeEffect : IDirectInputEffect {
     Driver* driver;
     bool playing = false;
     LONG magnitude = 0, applied = 0, direction = 1;
-    DWORD lastFlags = 0;
+    DWORD axis = 0, lastFlags = 0;
     FakeEffect(Driver* d) : driver(d) {}
     STDMETHOD(QueryInterface)(REFIID, void**) override { return E_NOINTERFACE; }
     STDMETHOD_(ULONG, AddRef)() override { return 1; }
@@ -47,8 +48,10 @@ struct Driver {
     bool acquired = false;
     DWORD state = DIGFFS_ACTUATORSON | DIGFFS_POWERON | DIGFFS_SAFETYSWITCHON;
     int acquires = 0, creates = 0, starts = 0;
+    DWORD rejectAxis = (DWORD)-1;
     std::vector<FakeEffect*> effects;
     std::vector<GUID> kinds;
+    std::vector<DWORD> axes;
 };
 ULONG FakeEffect::Release() {
     auto& l = driver->effects;
@@ -60,6 +63,7 @@ ULONG FakeEffect::Release() {
 HRESULT FakeEffect::SetParameters(const DIEFFECT* e, DWORD flags) {
     if (!driver->acquired) return DIERR_NOTEXCLUSIVEACQUIRED;
     magnitude = ((const DICONSTANTFORCE*)e->lpvTypeSpecificParams)->lMagnitude;
+    if (e->rgdwAxes) axis = e->rgdwAxes[0];
     if (flags & DIEP_DIRECTION) direction = e->rglDirection[0];
     lastFlags = flags;
     if (flags & DIEP_START) { playing = true; applied = magnitude * (direction < 0 ? -1 : 1); }
@@ -93,12 +97,15 @@ static HRESULT WINAPI Poll(IDirectInputDevice8A*) { return DI_OK; }
 static HRESULT WINAPI ForceState(IDirectInputDevice8A* self, DWORD* out) { *out = D(self)->state; return DI_OK; }
 static HRESULT WINAPI Command(IDirectInputDevice8A*, DWORD) { return DI_OK; }
 static HRESULT WINAPI Caps(IDirectInputDevice8A*, LPDIDEVCAPS c) { c->dwAxes = 1; c->dwButtons = 0; return DI_OK; }
-static HRESULT WINAPI Create(IDirectInputDevice8A* self, REFGUID kind, const DIEFFECT*, IDirectInputEffect** out, IUnknown*) {
+static HRESULT WINAPI Create(IDirectInputDevice8A* self, REFGUID kind, const DIEFFECT* e, IDirectInputEffect** out, IUnknown*) {
     Driver* d = D(self);
     if (!d->acquired) return DIERR_NOTEXCLUSIVEACQUIRED;
     d->creates++;
     d->kinds.push_back(kind);
+    d->axes.push_back(e->rgdwAxes[0]);
+    if (e->rgdwAxes[0] == d->rejectAxis) return E_INVALIDARG;
     auto* fx = new FakeEffect(d);
+    fx->axis = e->rgdwAxes[0];
     d->effects.push_back(fx);
     *out = fx;
     return DI_OK;
@@ -385,6 +392,51 @@ static void TestModel() {
 
 // --- effects --------------------------------------------------------------------------------------
 static void TestEffects() {
+    // Exercise the production physics-thread detector, not just synthetic effects.
+    {
+        KerbDetector detector;
+        float bump[2] = {0.1f, 0};
+        detector.Sample(bump, false, 1.0); // discontinuity/teleport seeds only
+        assert(detector.seq == 0);
+        detector.Sample(bump, true, 1.02);
+        assert(detector.seq == 1 && detector.dir == -1);
+        detector.Sample(bump, true, 1.20); // sustained left compression
+        assert(detector.seq == 1);
+        bump[1] = 0.12f;
+        detector.Sample(bump, true, 1.22); // right hits while left stays compressed
+        assert(detector.seq == 2 && detector.dir == 1);
+        bump[1] = -0.5f;
+        detector.Sample(bump, true, 1.24); // rebound rearms, never hits
+        assert(detector.seq == 2);
+        bump[1] = 0.12f;
+        detector.Sample(bump, true, 1.25); // wheel-local debounce
+        assert(detector.seq == 2);
+        detector.Sample(bump, true, 1.30);
+        assert(detector.seq == 3);
+        bump[0] = bump[1] = 0;
+        detector.Sample(bump, true, 1.40);
+        bump[0] = bump[1] = 0.1f;
+        detector.Sample(bump, true, 1.50);
+        assert(detector.seq == 4 && detector.dir == 0);
+
+        EffectParams params;
+        params.kerbs = 1;
+        Telemetry t = Car(20);
+        t.seq = 10;
+        t.kerbSeq = detector.seq;
+        t.kerbHit = detector.hit;
+        t.kerbDir = 1;
+        t.kerbTime = 1.50;
+        // Current bump is already zero: output skipped the actual impact sample.
+        Effects fx;
+        fx.Step(t, 1, 1.52, 0.0025f, params);
+        assert(fx.Step(t, 1, 1.545, 0.0025f, params).kerb > 0.1f);
+        ++t.seq;
+        assert(NearZero(fx.Step(t, 1, 2.0, 0.0025f, params).kerb));
+        Effects stale;
+        stale.Step(t, 1, 2.0, 0.0025f, params);
+        assert(NearZero(stale.Step(t, 1, 2.025, 0.0025f, params).kerb));
+    }
     EffectParams p;
     float dt = 0.0025f;
     double now = 100;
@@ -398,12 +450,47 @@ static void TestEffects() {
         EffectParams k = p;
         assert(NearZero(off.Step(t, 1.0f, now, dt, p).kerb));
         k.kerbs = 1.0f;
-        float first = on.Step(t, 1.0f, now, dt, k).kerb;
+        on.Step(t, 1.0f, now, dt, k); // starts at zero, like vehicle hits
+        float first = on.Step(t, 1.0f, now + 0.025, dt, k).kerb;
         assert(first > 0.2f);
         t.bump[1] = 0.0f;
         float later = 0;
         for (int i = 0; i < 200; i++) later = on.Step(t, 1.0f, now + (i + 1) * dt, dt, k).kerb;   // 0.5 s
         assert(fabsf(later) < 0.01f);
+    }
+    // Kerbs: same waveform as a full-strength vehicle hit, left/right direction,
+    // no retrigger from repeated telemetry, no rebound jolt, smaller bumps felt.
+    {
+        EffectParams k = p;
+        k.kerbs = k.carHits = 1.0f;
+        Telemetry t = Car(150.0f / 3.6f);
+        t.seq = t.carHitSeq = 1;
+        t.bump[1] = 1.0f;
+        t.carHitLat = 1.0f;
+        t.carHitSpeed = t.speed;
+        Effects fx;
+        Telemetry baseline = Car(t.speed);
+        fx.Step(baseline, 1.0f, now - dt, dt, k); // seed collision counters before the hit
+        for (int i = 0; i < 160; ++i) {
+            ++t.seq; // sustained compression does not restart the jolt
+            EffectParts e = fx.Step(t, 1.0f, now + i * dt, dt, k);
+            assert(fabsf(e.kerb - e.carHit) < 0.00001f);
+        }
+        assert(NearZero(fx.Step(t, 1.0f, now + 0.5, dt, k).kerb));
+        ++t.seq;
+        t.bump[1] = -1.0f; // extension rearms but cannot trigger
+        assert(NearZero(fx.Step(t, 1.0f, now + 0.51, dt, k).kerb));
+        ++t.seq;
+        t.bump[0] = 0.12f;
+        t.bump[1] = 0;
+        fx.Step(t, 1.0f, now + 0.52, dt, k);
+        assert(fx.Step(t, 1.0f, now + 0.55, dt, k).kerb < -0.1f);
+        k.kerbs = 0;
+        assert(NearZero(fx.Step(t, 1.0f, now + 0.56, dt, k).kerb));
+        k.kerbs = 1;
+        t.valid = false;
+        ++t.seq;
+        assert(NearZero(fx.Step(t, 1.0f, now + 0.57, dt, k).kerb));
     }
     // Road rumble: the surface's own rumble, at speed; off (the default) nothing.
     {
@@ -1040,6 +1127,48 @@ static void TestDevice() {
     assert(driver.effects.empty());
 }
 
+static void TestForceAxis() {
+    void* vt[32] = {};
+    vt[2] = (void*)&ReleaseDevice; vt[3] = (void*)&Caps; vt[5] = (void*)&FakeGetProp; vt[6] = (void*)&FakeSetProp;
+    vt[7] = (void*)&AcquireDevice; vt[8] = (void*)&UnacquireDevice; vt[9] = (void*)&DeviceState;
+    vt[18] = (void*)&Create; vt[21] = (void*)&ForceState; vt[22] = (void*)&Command; vt[25] = (void*)&Poll;
+    Driver driver = {};
+    driver.vtable = vt;
+    g_cfg = Config();
+    g_cfg.device = -1;
+    DeviceWrap* d = Open(driver);
+    d->axisOfs = 0;
+    d->forceAxisOfs = 4;
+    d->dataSize = 2 * sizeof(LONG);
+    d->Acquire();
+    assert(Device_Service(10.0, true, false) == d);
+    assert(driver.effects.size() == 1 && driver.effects[0]->axis == 4);
+    Device_Send(0.4f, 10.1);
+    assert(driver.effects[0]->axis == 4);
+    s_wheelRaw = 5000;
+    float pos = 0;
+    assert(Device_ReadWheel(d, 10.2, &pos) && fabsf(pos - 0.5f) < 1e-3f);
+    d->Release();
+    assert(driver.effects.empty());
+
+    driver = Driver{};
+    driver.vtable = vt;
+    driver.rejectAxis = 4;
+    d = Open(driver);
+    d->axisOfs = 0;
+    d->forceAxisOfs = 4;
+    d->dataSize = 2 * sizeof(LONG);
+    d->Acquire();
+    assert(Device_Service(20.0, true, false) == d);
+    assert(driver.creates == 2 && driver.axes.size() == 2 && driver.axes[0] == 4 && driver.axes[1] == 0);
+    assert(driver.effects.size() == 1 && driver.effects[0]->axis == 0);
+    Device_Send(0.4f, 20.1);
+    assert(driver.effects[0]->axis == 0);
+    assert(Device_Service(20.6, true, false) == d && driver.creates == 2);
+    d->Release();
+    assert(driver.effects.empty());
+}
+
 int main() {
     TestEffects();
     InitializeCriticalSection(&g_diLock);
@@ -1049,5 +1178,6 @@ int main() {
     TestRearSlide();
     TestEngine();
     TestDevice();
+    TestForceAxis();
     puts("FFB filter, model, engine and device tests passed");
 }

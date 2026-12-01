@@ -21,7 +21,8 @@ struct Output {
     DeviceWrap* dev = nullptr;
     IDirectInputEffect* fx = nullptr;
     LONG gen = -1;                  // the device's acquireGen the effect was started for
-    LONG axis = -1;                 // the axis offset it was created on
+    DWORD axis = (DWORD)-1;           // the actuator axis offset it was created on
+    DWORD wantedAxis = (DWORD)-1;     // the device's preferred axis, so a fallback is not rebuilt every frame
     bool ready = false;             // playing and accepting updates
     bool rebuild = false;           // recreate before the next start
     bool inhibited = false;         // hardware power / safety switch off
@@ -93,7 +94,9 @@ void ReleaseEffect() {
     s_out.dev = dev;
 }
 
-DWORD Axis(DeviceWrap* d) { return d->axisOfs >= 0 ? (DWORD)d->axisOfs : DIJOFS_X; }
+DWORD OutputAxis(DeviceWrap* d) {
+    return d->forceAxisOfs >= 0 ? (DWORD)d->forceAxisOfs : (d->axisOfs >= 0 ? (DWORD)d->axisOfs : DIJOFS_X);
+}
 
 // Constant force with the given magnitude and direction (+1 / -1).
 DIEFFECT ConstantParams(DWORD* axes, LONG* dirs, DICONSTANTFORCE* cf) {
@@ -128,24 +131,37 @@ bool PrepareWheel(DeviceWrap* d) {
 // Creates (if needed) and starts the effect at zero force.
 bool StartEffect(DeviceWrap* d, double now) {
     if (!PrepareWheel(d)) return false;
-    if (s_out.rebuild || !s_out.fx || s_out.axis != d->axisOfs) {
+    DWORD wantedAxis = OutputAxis(d);
+    if (s_out.rebuild || !s_out.fx || s_out.wantedAxis != wantedAxis) {
         ReleaseEffect();
-        DWORD axes[1] = {Axis(d)};
-        LONG dirs[1] = {1};
-        DICONSTANTFORCE cf = {0};
-        DIEFFECT e = ConstantParams(axes, dirs, &cf);
-        HRESULT hr = d->real->CreateEffect(GUID_ConstantForce, &e, &s_out.fx, nullptr);
-        if (FAILED(hr)) {
-            s_out.fx = nullptr;
-            Check(hr, "creating the constant force");
-            return false;
+        DWORD configuredAxis = d->axisOfs >= 0 ? (DWORD)d->axisOfs : DIJOFS_X;
+        DWORD candidates[2] = {wantedAxis, configuredAxis};
+        int count = candidates[0] == candidates[1] ? 1 : 2;
+        for (int i = 0; i < count; i++) {
+            DWORD outputAxis = candidates[i];
+            DWORD axes[1] = {outputAxis};
+            LONG dirs[1] = {1};
+            DICONSTANTFORCE cf = {0};
+            DIEFFECT e = ConstantParams(axes, dirs, &cf);
+            HRESULT hr = d->real->CreateEffect(GUID_ConstantForce, &e, &s_out.fx, nullptr);
+            if (FAILED(hr)) {
+                s_out.fx = nullptr;
+                if (hr == (HRESULT)E_INVALIDARG && i + 1 < count) {
+                    Log("ffb: actuator axis %lu rejected 0x%08lX; trying axis %lu", outputAxis, hr, candidates[i + 1]);
+                    continue;
+                }
+                Check(hr, "creating the constant force");
+                return false;
+            }
+            s_out.axis = outputAxis;
+            s_out.wantedAxis = wantedAxis;
+            DIDEVCAPS caps = {};
+            caps.dwSize = sizeof(caps);
+            d->real->GetCapabilities(&caps);
+            Log("ffb: constant force on '%s' (%lu axes, %lu buttons), axis offset %lu, %s updates", d->name, caps.dwAxes,
+                caps.dwButtons, outputAxis, g_cfg.restartEffects ? "restarting" : "plain");
+            break;
         }
-        s_out.axis = d->axisOfs;
-        DIDEVCAPS caps = {};
-        caps.dwSize = sizeof(caps);
-        d->real->GetCapabilities(&caps);
-        Log("ffb: constant force on '%s' (%lu axes, %lu buttons), axis offset %ld, %s updates", d->name, caps.dwAxes,
-            caps.dwButtons, d->axisOfs, g_cfg.restartEffects ? "restarting" : "plain");
     }
     if (!Check(s_out.fx->Start(1, 0), "starting the constant force")) return false;
     s_out.ready = true;
@@ -334,7 +350,7 @@ DeviceWrap* Device_Service(double now, bool focused, bool manualRestart) {
     CheckHealth(now);
     if (!d->acquired) { SetStatus("Waiting: '%s' is not acquired", d->name); return nullptr; }
     if (s_out.inhibited) { SetStatus("Off: '%s' reports its force feedback switched off", d->name); return nullptr; }
-    bool needStart = !s_out.ready || s_out.gen != d->acquireGen || s_out.axis != d->axisOfs || !s_out.fx;
+    bool needStart = !s_out.ready || s_out.gen != d->acquireGen || s_out.wantedAxis != OutputAxis(d) || !s_out.fx;
     if (needStart && now >= s_out.retryTime) {
         bool ok = StartEffect(d, now);
         s_out.healthTime = now + 0.5;
@@ -361,7 +377,7 @@ void Device_Send(float force, double now) {
     if (labs(m - s_out.sent) < 10 && now - s_out.sentTime < 0.05) return;
     // The side as a signed magnitude ([FFB] ForceDirection=0) or as the effect's direction (=1).
     LONG dir = g_cfg.forceDirection && m < 0 ? -1 : 1;
-    DWORD axes[1] = {Axis(s_out.dev)};
+    DWORD axes[1] = {s_out.axis};
     LONG dirs[1] = {dir};
     DICONSTANTFORCE cf = {g_cfg.forceDirection ? labs(m) : m};
     DIEFFECT e = ConstantParams(axes, dirs, &cf);

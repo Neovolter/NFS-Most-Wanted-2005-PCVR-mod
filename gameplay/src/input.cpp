@@ -19,6 +19,10 @@ struct AxisCal {
     float released = 0, pressed = 65535;
 };
 static std::vector<AxisCal> s_cal;
+static Binding s_calGlobalAxis{};
+static bool s_calGlobalAxisKnown = false;
+static int s_calGlobalReleased = -1, s_calGlobalPressed = -1;
+static volatile LONG s_configVersion = 0;
 
 static HWND CreateHiddenWindow() {
     return CreateWindowExA(WS_EX_TOOLWINDOW, "STATIC", "nfsmw_gameplay", WS_POPUP, 0, 0, 1, 1,
@@ -40,13 +44,16 @@ static int s_capRest = -1;
 static bool s_reparse = false;
 
 static void ParseAll() {
+    std::vector<Binding> oldClutch = s_clutch;
+    std::vector<AxisCal> oldCal = s_cal;
+    std::vector<Binding> clutch;
     std::string err;
     auto parse = [&](const char* what, const std::string& text, std::vector<Binding>& out) {
         if (!ParseBindings(text, out, &err)) Log("config: %s: %s", what, err.c_str());
         for (auto& b : out)
             if (b.kind != BK_KEY) s_joyWanted[b.joy] = true;
     };
-    parse("Clutch", g_cfg.clutch, s_clutch);
+    parse("Clutch", g_cfg.clutch, clutch);
     parse("Reverse", g_cfg.gear[0], s_gear[0]);
     for (int g = 1; g <= kMaxGears; g++) {
         char name[16];
@@ -76,18 +83,58 @@ static void ParseAll() {
     for (int i = 0; i < BTN_COUNT; i++) parse(kButtonKeys[i], g_cfg.button[i], s_button[i]);
     for (int i = 0; i < SEAT_COUNT; i++) parse(kSeatKeys[i], g_cfg.seat[i], s_seat[i]);
 
+    s_clutch.swap(clutch);
     s_cal.resize(s_clutch.size());
+    std::vector<bool> used(oldClutch.size());
+    int firstNewAxis = -1;
     for (size_t i = 0; i < s_clutch.size(); i++) {
-        if (s_clutch[i].kind != BK_AXIS) continue;
-        if (g_cfg.clutchReleased >= 0) {
-            s_cal[i].known = true;
-            s_cal[i].released = (float)g_cfg.clutchReleased;
-            s_cal[i].pressed = g_cfg.clutchPressed >= 0 ? (float)g_cfg.clutchPressed
-                                                        : (g_cfg.clutchReleased > 32767 ? 0.0f : 65535.0f);
-        } else if (s_clutch[i].invert) {
-            s_cal[i] = {true, 65535.0f, 0.0f};
+        const Binding& b = s_clutch[i];
+        if (b.kind != BK_AXIS) continue;
+        s_cal[i] = AxisCal{};
+        int old = -1;
+        for (size_t j = 0; j < oldClutch.size(); j++) {
+            const Binding& previous = oldClutch[j];
+            if (!used[j] && previous.kind == BK_AXIS && previous.joy == b.joy && previous.index == b.index) {
+                old = (int)j;
+                used[j] = true;
+                break;
+            }
+        }
+        if (old >= 0) {
+            if ((size_t)old < oldCal.size()) {
+                s_cal[i] = oldCal[old];
+                if (oldClutch[old].invert != b.invert && s_cal[i].known)
+                    std::swap(s_cal[i].released, s_cal[i].pressed);
+            }
+        } else {
+            if (firstNewAxis < 0) firstNewAxis = (int)i;
+            if (b.invert) s_cal[i] = {true, 65535.0f, 0.0f};
         }
     }
+
+    bool endpointsChanged = g_cfg.clutchReleased != s_calGlobalReleased || g_cfg.clutchPressed != s_calGlobalPressed;
+    int globalAxisIndex = -1;
+    for (size_t i = 0; i < s_clutch.size(); i++)
+        if (s_clutch[i].kind == BK_AXIS && s_clutch[i].joy == s_calGlobalAxis.joy && s_clutch[i].index == s_calGlobalAxis.index) {
+            globalAxisIndex = (int)i;
+            break;
+        }
+    int globalTarget = -1;
+    if (endpointsChanged || !s_calGlobalAxisKnown || (globalAxisIndex < 0 && firstNewAxis >= 0))
+        globalTarget = firstNewAxis >= 0 ? firstNewAxis : globalAxisIndex;
+    if (globalTarget >= 0 && g_cfg.clutchReleased >= 0) {
+        s_cal[globalTarget].known = true;
+        s_cal[globalTarget].released = (float)g_cfg.clutchReleased;
+        s_cal[globalTarget].pressed = g_cfg.clutchPressed >= 0 ? (float)g_cfg.clutchPressed
+            : (g_cfg.clutchReleased > 32767 ? 0.0f : 65535.0f);
+        s_calGlobalAxis = s_clutch[globalTarget];
+        s_calGlobalAxisKnown = true;
+    } else if (g_cfg.clutchReleased < 0) {
+        s_calGlobalAxisKnown = false;
+    }
+    s_calGlobalReleased = g_cfg.clutchReleased;
+    s_calGlobalPressed = g_cfg.clutchPressed;
+    InterlockedIncrement(&s_configVersion);
 }
 
 // Assigns JoyN slots to attached devices: by name substring if configured, else enumeration order.
@@ -563,4 +610,8 @@ InputSnapshot Input_Get() {
     s = s_snap;
     LeaveCriticalSection(&s_lock);
     return s;
+}
+
+uint32_t Input_ConfigVersion() {
+    return (uint32_t)InterlockedCompareExchange(&s_configVersion, 0, 0);
 }

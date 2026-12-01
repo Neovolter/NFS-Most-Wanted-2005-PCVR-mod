@@ -1,6 +1,11 @@
 #include "common.h"
 #include <stdio.h>
 #include <stdarg.h>
+#include <cerrno>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
 
 Config g_cfg;
 const char* const kButtonKeys[6] = {"Handbrake", "Nitrous", "Speedbreaker", "ResetCar", "Camera", "LookBack"};
@@ -98,6 +103,31 @@ void Log(const char* fmt, ...) {
     LeaveCriticalSection(&s_logLock);
 }
 
+static bool FullyConsumed(const std::string& text, const char* end) {
+    const char* limit = text.c_str() + text.size();
+    while (end < limit && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    return end == limit;
+}
+
+float ParseFloat(const std::string& text, float def) {
+    const char* begin = text.c_str();
+    errno = 0;
+    char* end = nullptr;
+    float value = strtof(begin, &end);
+    if (end == begin || errno == ERANGE || !std::isfinite(value) || !FullyConsumed(text, end)) return def;
+    return value;
+}
+
+int ParseInt(const std::string& text, int def) {
+    const char* begin = text.c_str();
+    errno = 0;
+    char* end = nullptr;
+    long value = strtol(begin, &end, 10);
+    if (end == begin || errno == ERANGE || value < std::numeric_limits<int>::min() ||
+        value > std::numeric_limits<int>::max() || !FullyConsumed(text, end)) return def;
+    return static_cast<int>(value);
+}
+
 static std::string ReadStr(const char* sec, const char* key, const char* def) {
     char buf[512];
     GetPrivateProfileStringA(sec, key, def, buf, sizeof(buf), IniPath());
@@ -117,9 +147,9 @@ bool LegacyGripBalance(const char* section, const char* path, float* grip, float
     float f = 1.0f, r = 1.0f;
     bool any = false;
     if (GetPrivateProfileStringA(section, "FrontGrip", "", buf, sizeof(buf), path) > 0)
-        f = Clamp((float)atof(buf), 0.5f, 1.5f), any = true;
+        f = Clamp(ParseFloat(buf, 1.0f), 0.5f, 1.5f), any = true;
     if (GetPrivateProfileStringA(section, "RearGrip", "", buf, sizeof(buf), path) > 0)
-        r = Clamp((float)atof(buf), 0.5f, 1.5f), any = true;
+        r = Clamp(ParseFloat(buf, 1.0f), 0.5f, 1.5f), any = true;
     if (!any) return false;
     *balance = Clamp((f - r) / (f + r), -0.5f, 0.5f);
     *grip = Clamp(*grip * (f + r) * 0.5f, 0.3f, 2.0f);
@@ -128,12 +158,12 @@ bool LegacyGripBalance(const char* section, const char* path, float* grip, float
 
 static float ReadFloat(const char* sec, const char* key, float def) {
     std::string s = ReadStr(sec, key, "");
-    return s.empty() ? def : (float)atof(s.c_str());
+    return ParseFloat(s, def);
 }
 
 static int ReadInt(const char* sec, const char* key, int def) {
     std::string s = ReadStr(sec, key, "");
-    return s.empty() ? def : atoi(s.c_str());
+    return ParseInt(s, def);
 }
 
 void LoadConfig() {
@@ -159,7 +189,17 @@ void LoadConfig() {
     c.deadzone = Clamp(ReadFloat("Clutch", "Deadzone", c.deadzone), 0.0f, 0.4f);
     c.biteStart = Clamp(ReadFloat("Clutch", "BiteStart", c.biteStart), 0.0f, 1.0f);
     c.biteEnd = Clamp(ReadFloat("Clutch", "BiteEnd", c.biteEnd), 0.0f, 1.0f);
-    if (c.biteStart < c.biteEnd + 0.02f) c.biteStart = c.biteEnd + 0.02f;
+    // Hand-edited endpoints can cross or leave no usable span. Keep every valid pair (including
+    // all UI values) unchanged; an invalid pair gets the safe shipped defaults, never BiteStart > 1.
+    // Allow two float epsilons so a decimal 0.02 span (e.g. 0.70/0.68) survives float rounding.
+    constexpr float minBiteSpan = 0.02f;
+    constexpr float biteSpanTolerance = 2.0f * std::numeric_limits<float>::epsilon();
+    if (!(c.biteStart >= 0.0f && c.biteStart <= 1.0f && c.biteEnd >= 0.0f &&
+          c.biteEnd < c.biteStart && c.biteStart - c.biteEnd >= minBiteSpan - biteSpanTolerance)) {
+        const Config defaults;
+        c.biteStart = defaults.biteStart;
+        c.biteEnd = defaults.biteEnd;
+    }
     c.strength = Clamp(ReadFloat("Clutch", "Strength", c.strength), 0.1f, 2.0f);
     c.lockRpm = Clamp(ReadFloat("Clutch", "LockRPM", c.lockRpm), 10.0f, 2000.0f);
     c.buttonPressTime = Clamp(ReadFloat("Clutch", "ButtonPressTime", c.buttonPressTime), 0.0f, 5.0f);
@@ -230,11 +270,15 @@ void LoadConfig() {
     c.damageStrength = Clamp(ReadFloat("Damage", "Strength", c.damageStrength), 0.0f, 10.0f);
     c.damageSmoke = ReadInt("Damage", "Smoke", 1) != 0;
     c.noHeavySupport = ReadInt("Traffic", "NoHeavySupport", 1) != 0;   // replaces NoSuvCops (which also removed SUV patrols)
+    c.raceTrafficFloor = Clamp(ReadFloat("Traffic", "RaceDensityFloor", 75.0f), -1.0f, 100.0f);
+    c.careerTrafficMultiplier = Clamp(ReadFloat("Traffic", "CareerMultiplier", 3.0f), 1.0f, 10.0f);
+    c.opponentSpeed = Clamp(ReadFloat("Races", "OpponentSpeed", 1.0f), 0.25f, 2.0f);
     c.normalDragRaces = ReadInt("Races", "NormalDragRaces", 1) != 0;
     c.normalDragHud = ReadInt("Races", "NormalDragHud", 1) != 0;
+    c.tollboothTimeBonus = Clamp(ReadFloat("Races", "TollboothTimeBonus", c.tollboothTimeBonus), 0.0f, 300.0f);
     c.gameTuning = ReadInt("Physics", "GameTuning", 1) != 0;
     c.heatSmokeFrom = Clamp(ReadFloat("Engine", "SmokeFrom", c.heatSmokeFrom), 0.1f, 1.0f);
-    c.smokeTrail = Clamp(ReadFloat("Damage", "SmokeTrail", c.smokeTrail), 0.0f, 1.0f);
+    c.smokeTrail = Clamp(ReadFloat("Damage", "SmokeTrail", c.smokeTrail), 0.0f, 5.0f);
     c.smokeFrom = Clamp(ReadFloat("Damage", "SmokeFrom", c.smokeFrom), 0.5f, 1.0f);   // the game smokes at <= 50% health
     c.damageLossStart = Clamp(ReadFloat("Damage", "PowerLossStart", c.damageLossStart), 0.0f, 0.99f);
     c.damageLoss = Clamp(ReadFloat("Damage", "PowerLoss", c.damageLoss), 0.0f, 1.0f);
@@ -274,6 +318,7 @@ void LoadConfig() {
     c.offroadGrip = Clamp(ReadFloat("Physics", "OffroadGrip", c.offroadGrip), 0.2f, 1.0f);
     c.rainGrip = Clamp(ReadFloat("Physics", "RainGrip", c.rainGrip), 0.5f, 1.0f);
     c.downforce = Clamp(ReadFloat("Physics", "Downforce", c.downforce), -0.25f, 2.0f);
+    c.downforceSquared = ReadInt("Physics", "DownforceSquared", c.downforceSquared) != 0;
     c.downforceMatch = Clamp(ReadFloat("Physics", "DownforceMatchSpeed", c.downforceMatch), 50.0f, 400.0f);
     c.logPhysics = ReadInt("Physics", "LogPhysics", 0);
     c.wallBounce = Clamp(ReadFloat("Physics", "WallBounce", c.wallBounce), 0.0f, 1.0f);

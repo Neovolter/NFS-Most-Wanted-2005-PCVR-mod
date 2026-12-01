@@ -71,6 +71,10 @@ struct Config {
     int   spectatorWidth = 0;        // window client width in smooth/sbs modes (px); 0 = borderless, fills the monitor
     bool  seat = true;               // bumper / hood camera: eyes at the driver model's head
     bool  hideHead = true;           // leave out the driver model's head when it is at the eyes
+    float cinematicCameras = 1.0f;  // allow third-person crash and pursuit-breaker cameras in VR (live)
+    float showCustomDriverModel = 0.0f; // opt-in separate animated headless overlay (live F4 toggle)
+    float animatedDriverSpread = 1.0f; // radial hand-path scale, explicitly saved per car
+    float animatedDriverSave = 0.0f;   // F4 save request, consumed by cockpit update
     float hideArms = 1.0f;           // 1 = leave out the seated driver's arms and hands (a 0/1 float: live from F4)
     float hudPerCar = 0.0f;          // 1 = each car remembers its HUD size, distance and height ([Hud] per car; live from F4)
     float wheelOverHud = 0.0f;       // 1 = the car's steering wheel in front of the HUD panel while driving (live from F4)
@@ -117,7 +121,7 @@ struct Config {
     // the triangles along the gaze (0 = nearest), the selection's size (0 one triangle, 1..3 within
     // 2 / 5 / 10 cm, 4 the connected piece, 5 the whole draw entry); out: triangles selected.
     // Commands besides those above: 9 drop the selection, 10 fit the steering wheel's turning centre,
-    // 11 reset it.
+    // 11 reset it, 12 copy selection's triangle IDs, 13 mark handbrake, 14 mark shifter, 15 clear control marks.
     float editPicking = 0, editLayer = 0, editMode = 0, editPicked = 0;
     float headSize = 0.25f;          // how far down from the top of the driver model the head reaches (m)
     bool  sharedViewsOnce = true;    // rear view and environment map rendered once a frame, not per eye

@@ -21,6 +21,8 @@
 #include "cockpit.h"
 #include <string.h>
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <stdio.h>
 
 namespace {
@@ -227,9 +229,8 @@ constexpr uintptr_t kSelectAction = 0x479900;     // thiscall, no args
 constexpr int kDirectorView = 0x08;               // EVIEW_ID
 constexpr int kDirectorTrackCopTimer = 0x2B4;     // seconds of track-cop camera left
 // SelectAction has more ways off the driving camera: the ICE camera when a cinematic moment's
-// track is set or an NIS asks for it, and the moment camera (CDActionTrackCar). Whatever it picks
-// for the player's view is checked afterwards: anything but the driving camera is turned back
-// while VR runs, except during an NIS (race intros, busted: the game's own cutscenes).
+// track is set or an NIS asks for it, and the moment camera (CDActionTrackCar). With
+// CinematicCameras off, anything it picks for the player's view is turned back to driving.
 constexpr int kDirectorActionName = 0x1C;         // Attrib::StringKey of the current action: its string
 constexpr uintptr_t kDirectorSetAction = 0x4797F0; // thiscall, Attrib::StringKey (16 bytes) by value
 constexpr uintptr_t kStringKeyCtor = 0x453760;    // Attrib::StringKey::StringKey(const char*), thiscall
@@ -249,8 +250,8 @@ constexpr int kNisOverlayBusted = 3;
 // Pursuit breakers also start an NIS (the game's scripted cutscene, let through for race intros
 // and busted): ETriggerMomentNIS (handled at 0x63BE40, from its event slot 0 at 0x6424B3) stamps
 // the sim time in 0x90D9D4, and the moment code (0x641080) starts the NIS while that stamp is under
-// 2 s old, freezing the world and placing the car again after it. In VR the stamp is put back, so
-// the moment never starts: no frozen world, no respawn.
+// 2 s old, freezing the world and placing the car again after it. With CinematicCameras off in
+// VR the stamp is put back, so the moment never starts: no frozen world, no respawn.
 constexpr uintptr_t kCallTriggerMomentNis = 0x6424B3;
 constexpr uintptr_t kTriggerMomentNis = 0x63BE40;     // thiscall, no args
 constexpr uintptr_t kMomentNisTime = 0x90D9D4;        // float: when the last moment NIS was asked for
@@ -364,9 +365,13 @@ typedef void*(__stdcall* MatrixMultiply_t)(void* out, const void* a, const void*
 // WorldNearZ instead; the player car gets NearZ through its own matrices (see kCallWorldViewProj).
 bool s_depthSplit = false;
 
+// The car's depth interval ends at kCarFarZ; n == f makes f / (f - n) singular.
+bool ValidCarNearZ(float nearZ) { return nearZ > 0.0f && nearZ < kCarFarZ; }
+
 uint32_t NearArg(void* cam) {
-    if (!(g_cfg.nearZ > 0.0f)) return s_setupArgs[0];
+    if (!(g_cfg.nearZ > 0.0f) || !std::isfinite(g_cfg.nearZ)) return s_setupArgs[0];
     float nearZ = s_depthSplit ? g_cfg.worldNearZ : g_cfg.nearZ;
+    if (!(nearZ > 0.0f) || !std::isfinite(nearZ)) return s_setupArgs[0];
     uint32_t bits;
     memcpy(&bits, &nearZ, sizeof(bits));
     return bits;
@@ -385,6 +390,7 @@ bool ZColumnIs(const M4& m, float A, float B) {
 // The car's version: near NearZ, far kCarFarZ, depth squeezed into [0, kCarDepth].
 M4 CarDepthVariant(const M4& m) {
     float n = g_cfg.nearZ, f = kCarFarZ;
+    if (!ValidCarNearZ(n)) return m;
     float A = f / (f - n), B = -n * f / (f - n);
     M4 c = m;
     for (int i = 0; i < 4; i++) c.m[i][2] = kCarDepth * (A * m.m[i][3] + (i == 3 ? B : 0.0f));
@@ -407,6 +413,7 @@ int s_carHits = 0, s_carMissFrames = 0;
 bool s_depthSplitFailed = false;
 
 bool SplitPlayerDepth(void* view) {
+    if (!ValidCarNearZ(g_cfg.nearZ)) return false;
     uint8_t* plat = At<uint8_t*>(view, kViewPlatInfo);
     M4& P = *(M4*)(plat + kPlatProjection);
     if (fabsf(P.m[0][3]) > 1e-5f || fabsf(P.m[1][3]) > 1e-5f || fabsf(P.m[2][3] - 1.0f) > 1e-5f || fabsf(P.m[3][3]) > 1e-5f)
@@ -500,6 +507,18 @@ void ApplyEyeToCamera(void* cam, const uint8_t* savedParams, const EyeView& eye)
     E.m[3][3] = 1;
 
     M4 Ve = MMul(V, E);
+    bool finite = true;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            if (!std::isfinite(Ve.m[i][j])) finite = false;
+    if (!finite) {
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            Log("game: eye transform is not finite; keeping the game camera (WorldScale=%g)", g_cfg.worldScale);
+        }
+        Ve = V;
+    }
     memcpy((char*)cam + kCamMatrix, &Ve, sizeof(Ve));
 
     // Keep the derived fields consistent, as Camera::SetCameraMatrix would.
@@ -524,20 +543,47 @@ void ApplyEyeToCamera(void* cam, const uint8_t* savedParams, const EyeView& eye)
 // resulting projection.
 // Sets a view up from `cam` with that FOV (the render target's size faked as above). sub_6CF400
 // applies the 1.15 aspect factor to the player and glow views (1, 2, 4, 5) only.
+bool ValidFovTangents(float tanX, float tanY) {
+    return tanX > 0.0f && tanY > 0.0f && std::isfinite(tanX) && std::isfinite(tanY);
+}
+
 void SetupViewFov(void* view, int index, void* cam, float tanX, float tanY, const uint32_t* args) {
+    if (!ValidFovTangents(tanX, tanY)) {
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            Log("game: invalid FOV tangents (%g, %g); using 45-degree axes", tanX, tanY);
+        }
+        tanX = tanY = 1.0f;
+    }
+    void* rt = At<void*>(view, kViewRenderTarget);
+    bool scaled = index == 1 || index == 2 || index == 4 || index == 5;
+    float scale = scaled ? *(float*)kPlayerAspectScale : 1.0f;
     float hx = atanf(tanX), hy = atanf(tanY);
     int fov = (int)(2 * hx / kTwoPi * 65536.0f + 0.5f);
-    At<uint16_t>(cam, kCamFov) = (uint16_t)std::min(fov, 65000);
+    float ratio = hy / hx;
+    double targetHeight = 100000.0 * ratio / scale;
+    if (fov >= 32768 || (rt && (!std::isfinite(targetHeight) || targetHeight < 0.5 ||
+        targetHeight > (double)std::numeric_limits<int>::max() - 0.5))) {
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            Log("game: FOV tangents (%g, %g) exceed the game's representation; using 45-degree axes",
+                tanX, tanY);
+        }
+        tanX = tanY = 1.0f;
+        hx = hy = atanf(tanX);
+        fov = (int)(2 * hx / kTwoPi * 65536.0f + 0.5f);
+        ratio = 1.0f;
+    }
+    At<uint16_t>(cam, kCamFov) = (uint16_t)std::max(1, std::min(fov, 32767));
 
-    void* rt = At<void*>(view, kViewRenderTarget);
     int savedW = 0, savedH = 0;
     if (rt) {
         savedW = At<int>(rt, kRtWidth);
         savedH = At<int>(rt, kRtHeight);
-        bool scaled = index == 1 || index == 2 || index == 4 || index == 5;
-        float scale = scaled ? *(float*)kPlayerAspectScale : 1.0f;
         At<int>(rt, kRtWidth) = 100000;
-        At<int>(rt, kRtHeight) = (int)(100000.0f * (hy / hx) / scale + 0.5f);
+        At<int>(rt, kRtHeight) = (int)(100000.0f * ratio / scale + 0.5f);
     }
     oViewSetup(At<void*>(view, kViewPlatInfo), nullptr, view, NearArg(cam), args[1], args[2], args[3]);
     if (rt) {
@@ -570,24 +616,37 @@ void* __stdcall hkWorldViewMultiply(void* out, const void* local, const void* vi
 // (looked up again every second, as global data can be reloaded).
 bool s_mirrorPatched = false;
 
-void FixGameMirrors() {
-    static DWORD last;
-    static uint8_t* mat;
-    static float original[30];
-    static bool haveOriginal;
-    if (GetTickCount() - last >= 1000 || !mat) {
-        last = GetTickCount();
-        uint8_t* m = ((uint8_t*(__cdecl*)(uint32_t))kGetLightMaterial)(kMirrorMaterialHash);
-        mat = m && At<uint32_t>(m, kMatNameHash) == kMirrorMaterialHash ? m : nullptr;
-        if (mat && !haveOriginal) {
-            memcpy(original, mat + kMatData, sizeof(original));
-            haveOriginal = true;
+struct MirrorMaterialOriginals {
+    uint8_t* material = nullptr;
+    uint8_t* captured = nullptr;
+    float values[30] = {};
+    bool have = false;
+
+    void Capture(uint8_t* next) {
+        material = next;
+        // A reloaded global can return a different material object. Its originals must not inherit
+        // the previous object's values; the once-per-object capture remains intentional. A temporary
+        // missing lookup does not discard originals if the same object comes back.
+        if (next && next != captured) {
+            captured = next;
+            memcpy(values, next + kMatData, sizeof(values));
+            have = true;
         }
     }
-    if (!mat || !haveOriginal) return;
-    float* f = (float*)(mat + kMatData);
+};
+
+void FixGameMirrors() {
+    static DWORD last;
+    static MirrorMaterialOriginals original;
+    if (GetTickCount() - last >= 1000 || !original.material) {
+        last = GetTickCount();
+        uint8_t* m = ((uint8_t*(__cdecl*)(uint32_t))kGetLightMaterial)(kMirrorMaterialHash);
+        original.Capture(m && At<uint32_t>(m, kMatNameHash) == kMirrorMaterialHash ? m : nullptr);
+    }
+    if (!original.material || !original.have) return;
+    float* f = (float*)(original.material + kMatData);
     float want[30];
-    memcpy(want, original, sizeof(want));
+    memcpy(want, original.values, sizeof(want));
     if (g_cfg.gameMirrors && s_mirrorPatched) {
         for (int i = 0; i < 3; i++) want[kMatDiffMinR + i] = want[kMatDiffMaxR + i] = 1.0f;
         want[kMatSpecMinScale] = want[kMatSpecMaxScale] = 0.0f;
@@ -872,7 +931,7 @@ void SetupPlayerView(void* view, void* cam, float tanX, float tanY) {
 
     float p00 = At<float>(plat, kPlatProjection + 0x00);
     float p11 = At<float>(plat, kPlatProjection + 0x14);
-    if (p00 != 0 && p11 != 0) {
+    if (std::isfinite(p00) && std::isfinite(p11) && p00 != 0 && p11 != 0) {
         s_tanX = 1.0f / fabsf(p00);
         s_tanY = 1.0f / fabsf(p11);
     }
@@ -984,7 +1043,7 @@ void __cdecl hkRenderScene() {
     if (s_shadowPause > 0) s_shadowPause--;
     memcpy(s_seatCamera, base, sizeof(s_seatCamera));
     s_seatCameraSet = true;
-    s_depthSplit = seated && g_cfg.depthSplit > 0.5f && g_cfg.nearZ > 0.0f && !s_depthSplitFailed;
+    s_depthSplit = seated && g_cfg.depthSplit > 0.5f && ValidCarNearZ(g_cfg.nearZ) && !s_depthSplitFailed;
     s_carProjSet = false;
     int carHitsFrame = 0, carMatricesFrame = 0;
     D3D_BeginEyes();
@@ -1087,21 +1146,18 @@ void __cdecl hkRenderScene() {
     s_stereoFrame = true;
 }
 
-// A totaled car (drag race crash, or an engine blown by the H-shifter mod's engine wear) cuts
-// to a third-person crash camera. In the headset that is a sudden jump out of the car, so it is
-// skipped while VR is running and the view stays in the cockpit.
+bool CinematicCamerasEnabled() { return g_cfg.cinematicCameras > 0.5f; }
+
 void __cdecl hkTotaledCam(void* player) {
-    if (Xr_Available()) {
+    if (Xr_Available() && !CinematicCamerasEnabled()) {
         Log("game: totaled camera skipped (VR)");
         return;
     }
     ((TotaledCamFn)kTotaledCam)(player);
 }
 
-// The other cinematic cameras cut away from the cockpit just the same, so they are off in VR too.
-// Pursuit, jump and crash cams all check the "Jump Cams" option first; it reads as off.
 bool __cdecl hkJumpCamsOn() {
-    if (Xr_Available()) return false;
+    if (Xr_Available() && !CinematicCamerasEnabled()) return false;
     return ((JumpCamsOnFn)kJumpCamsOn)();
 }
 
@@ -1109,7 +1165,7 @@ bool __cdecl hkJumpCamsOn() {
 bool s_iceSkipped = false;
 
 void __fastcall hkPlayIce(void* ice, void* edx, const char* name, const char* track) {
-    s_iceSkipped = Xr_Available();
+    s_iceSkipped = Xr_Available() && !CinematicCamerasEnabled();
     if (s_iceSkipped) {
         Log("game: cinematic camera '%s' skipped (VR)", track ? track : "");
         return;
@@ -1145,7 +1201,7 @@ void EndCinematicSlowdown(uint8_t* director) {
 
 void __fastcall hkSelectAction(uint8_t* director, void*) {
     float& timer = At<float>(director, kDirectorTrackCopTimer);
-    if (Xr_Available() && At<int>(director, kDirectorView) == 1 && timer > 0.0f) {
+    if (Xr_Available() && !CinematicCamerasEnabled() && At<int>(director, kDirectorView) == 1 && timer > 0.0f) {
         Log("game: pursuit breaker / cop camera skipped (VR)");
         timer = 0.0f;
     }
@@ -1153,14 +1209,15 @@ void __fastcall hkSelectAction(uint8_t* director, void*) {
 
     // Without any cut to refuse either, a slowdown is ended after 4 s.
     static DWORD slowSince = 0;
-    if (Xr_Available() && At<int>(director, kDirectorView) == 1 && At<float>(director, kDirectorSlowdown) > 0.0f) {
+    if (Xr_Available() && !CinematicCamerasEnabled() && At<int>(director, kDirectorView) == 1 &&
+        At<float>(director, kDirectorSlowdown) > 0.0f) {
         if (!slowSince) slowSince = GetTickCount();
         else if (GetTickCount() - slowSince > 4000) EndCinematicSlowdown(director);
     } else {
         slowSince = 0;
     }
 
-    if (!Xr_Available() || At<int>(director, kDirectorView) != 1 || *(void**)kNisInstance) return;
+    if (!Xr_Available() || CinematicCamerasEnabled() || At<int>(director, kDirectorView) != 1 || *(void**)kNisInstance) return;
     const char* action = At<const char*>(director, kDirectorActionName);
     const char* drive = (const char*)kActionDriveName;
     if (!action || !action[0] || action == drive || strcmp(action, drive) == 0 || strncmp(action, "CDActionDebug", 13) == 0)
@@ -1190,7 +1247,7 @@ void __fastcall hkTriggerMomentNis(void* ev, void*) {
     float* stamp = (float*)kMomentNisTime;
     float saved = *stamp;
     ((void(__thiscall*)(void*))kTriggerMomentNis)(ev);
-    if (Xr_Available() && *stamp != saved) {
+    if (Xr_Available() && !CinematicCamerasEnabled() && *stamp != saved) {
         *stamp = saved;
         Log("game: pursuit breaker cutscene skipped (VR)");
     }
@@ -1198,13 +1255,14 @@ void __fastcall hkTriggerMomentNis(void* ev, void*) {
 
 struct ActionKey { uint32_t hash64[2], hash32; const char* string; };
 
-// Director::SetAction for the player's view while VR runs: anything but the driving camera (or a
-// debug camera) becomes the driving camera, except during an NIS.
+// With CinematicCameras off, Director::SetAction keeps the player's view on the driving camera
+// (or a debug camera), except during an NIS.
 void __fastcall hkDirectorSetAction(uint8_t* director, void*, ActionKey key) {
     auto set = (void(__thiscall*)(void*, ActionKey))kDirectorSetAction;
     const char* drive = (const char*)kActionDriveName;
     const char* action = key.string;
-    if (Xr_Available() && At<int>(director, kDirectorView) == 1 && !*(void**)kNisInstance && action && action[0] &&
+    if (Xr_Available() && !CinematicCamerasEnabled() && At<int>(director, kDirectorView) == 1 &&
+        !*(void**)kNisInstance && action && action[0] &&
         action != drive && strcmp(action, drive) != 0 && strncmp(action, "CDActionDebug", 13) != 0) {
         static DWORD lastLog = 0;
         if (GetTickCount() - lastLog > 2000) {

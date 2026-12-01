@@ -10,7 +10,14 @@ void Log(const char*, ...) {}
 void ConfigFile(const char*, char* out, bool) { strcpy(out, "missing-cockpit-test.ini"); }
 void D3D_AddMirror(void*, const float*, int, const float*, int) {}
 void D3D_RegisterMirrorGlass(void*, int, int, const float*, const uint16_t*, int) {}
-void D3D_SetGlassCorners(void*, int, const float*) {}
+static void* capturedCornerIb;
+static int capturedCornerFirst;
+static float capturedCorners[8];
+void D3D_SetGlassCorners(void* ib, int first, const float* uv) {
+    capturedCornerIb = ib;
+    capturedCornerFirst = first;
+    memcpy(capturedCorners, uv, sizeof(capturedCorners));
+}
 void D3D_AddMirrorGlassPart(void*, int, const float*, const uint16_t*, int) {}
 void D3D_RegisterWheelDraw(void*, int) {}
 void D3D_AddDash(void*, const float*, const float*, const float*, const float*) {}
@@ -20,6 +27,7 @@ void D3D_AddColorTris(void*, const float* xyz, int triangles, uint32_t) {
     capturedColor.assign(xyz, xyz + triangles * 9);
     capturedColorCalls++;
 }
+void D3D_AddCustomDriver(void*, const float*, const CustomDriver::Controls&) {}
 void D3D_DrawOverlay(const float*, int, uint32_t) {}
 
 static uint8_t connData[0x500], anchorData[0xD0], moverData[16];
@@ -36,6 +44,64 @@ static void Check(bool ok, const char* message) {
     if (!ok) { fprintf(stderr, "FAIL: %s\n", message); exit(1); }
 }
 static void Near(float a, float b, const char* message) { Check(fabsf(a - b) < 0.0002f, message); }
+static void TestWheelPositionSave() {
+    // Driver fitting uses a separate file and an explicit save request, not
+    // the dashboard's one-second auto-save policy.
+    char driverDir[MAX_PATH], driverPath[MAX_PATH];
+    Check(GetTempPathA(MAX_PATH, driverDir) != 0, "driver temporary directory");
+    Check(GetTempFileNameA(driverDir, "drv", 0, driverPath) != 0, "driver temporary ini");
+    CarIni("AnimatedDriver");
+    CarIniFile* driverFile = nullptr;
+    for (auto& entry : s_carInis) if (!strcmp(entry.section, "AnimatedDriver")) driverFile = &entry;
+    Check(driverFile != nullptr, "driver has its own ini mapping");
+    char oldDriverPath[MAX_PATH]; strcpy(oldDriverPath, driverFile->path);
+    strcpy(driverFile->path, driverPath);
+    auto oldDriver = s_animatedDriverCar;
+    s_animatedDriverCar.car.clear(); s_animatedDriverCar.base[0] = 1;
+    UpdateAnimatedDriverCar("DRIVER_A");
+    g_cfg.animatedDriverSpread = 1.23f;
+    UpdateAnimatedDriverCar("DRIVER_A");
+    UpdateAnimatedDriverCar("DRIVER_B");
+    Near(g_cfg.animatedDriverSpread, 1, "unsaved driver fit never leaks to another car");
+    UpdateAnimatedDriverCar("DRIVER_A");
+    Near(g_cfg.animatedDriverSpread, 1, "unsaved driver fit is not persisted");
+    g_cfg.animatedDriverSpread = 1.23f; g_cfg.animatedDriverSave = 1;
+    UpdateAnimatedDriverCar("DRIVER_A");
+    Near(g_cfg.animatedDriverSave, 0, "driver save consumed once");
+    UpdateAnimatedDriverCar("DRIVER_B");
+    Near(g_cfg.animatedDriverSpread, 1, "saved fit does not leak");
+    UpdateAnimatedDriverCar("DRIVER_A");
+    Near(g_cfg.animatedDriverSpread, 1.23f, "saved driver fit reloads for its car");
+    s_animatedDriverCar = oldDriver; g_cfg.animatedDriverSpread = 1;
+    strcpy(driverFile->path, oldDriverPath);
+    Check(DeleteFileA(driverPath) != 0, "driver temporary ini removed");
+    char directory[MAX_PATH], temporary[MAX_PATH];
+    Check(GetTempPathA(MAX_PATH, directory) != 0, "temporary directory available");
+    Check(GetTempFileNameA(directory, "whl", 0, temporary) != 0, "temporary wheel ini created");
+    CarIniFile* file = nullptr;
+    for (auto& entry : s_carInis)
+        if (!strcmp(entry.section, "WheelPosition")) file = &entry;
+    Check(file != nullptr, "wheel location has its own ini mapping");
+    char savedPath[MAX_PATH];
+    strcpy(savedPath, file->path);
+    strcpy(file->path, temporary);
+    PerCar position = s_wheelPositionCar;
+    position.car = "SAVED_WHEEL_A";
+    g_cfg.wheelPosition[0] = 0.023f;
+    g_cfg.wheelPosition[1] = -0.041f;
+    SavePerCar(position);
+    g_cfg.wheelPosition[0] = g_cfg.wheelPosition[1] = 0;
+    position.car.clear();
+    UpdatePerCar(position, "SAVED_WHEEL_A");
+    Near(g_cfg.wheelPosition[0], 0.023f, "wheel right position reloads from ini");
+    Near(g_cfg.wheelPosition[1], -0.041f, "wheel up position reloads from ini");
+    UpdatePerCar(position, "UNSAVED_WHEEL_B");
+    Near(g_cfg.wheelPosition[0], 0, "another car does not inherit saved wheel right");
+    Near(g_cfg.wheelPosition[1], 0, "another car does not inherit saved wheel up");
+    strcpy(file->path, savedPath);
+    Check(DeleteFileA(temporary) != 0, "temporary wheel ini removed");
+}
+
 static void TestWheelOctants() {
     for (int x = -20; x <= 20; x++) {
         for (int y = -20; y <= 20; y++) {
@@ -667,6 +733,9 @@ static void TestPerCarDefaults() {
 
 // Triangle ids ignore order and winding; the edits file's text round-trips.
 static void TestEditsText() {
+    Check(SelectionText("CAR_MIRROR", {TriId(9, 2, 5), TriId(3, 1, 2), TriId(5, 9, 2)}) ==
+          "Solid: CAR_MIRROR\r\nTriangles (sorted vertex indices):\r\n1.2.3\r\n2.5.9\r\n",
+          "clipboard selection includes solid and unique sorted triangle IDs");
     Check(TriId(5, 2, 9) == TriId(9, 5, 2) && TriId(2, 9, 5) == TriId(2, 5, 9), "triangle id ignores order");
     Check(TriId(1, 2, 3) != TriId(1, 2, 4), "triangle ids differ");
     auto t = ParseTris("1.2.3, 40.50.60,7.8.9");
@@ -717,7 +786,37 @@ int main() {
     Check(CamaroTriangle(1, camaro) && !CamaroTriangle(0, camaro), "Camaro right selection ignores winding and side-specific");
     Check(CamaroTriangle(0, camaroLeft) && !CamaroTriangle(1, camaroLeft), "Camaro left selection ignores winding and side-specific");
     Check(!CamaroTriangle(1, camaroBody) && !CamaroTriangle(0, camaroBody), "Camaro body triangle excluded");
+    for (float width : {0.2f, 0.6f, 1.0f}) {
+        g_cfg.sideMirrorWidth = width;
+        for (bool flip : {false, true}) {
+            g_cfg.mirrorFlip = flip;
+            float l0, l1, r0, r1;
+            SideMirrorRange(0, &l0, &l1);
+            SideMirrorRange(1, &r0, &r1);
+            Near(std::min(l0, l1), 1 - width, "left mirror uses car-left (high-u) crop");
+            Near(std::max(l0, l1), 1, "left crop ends at right edge of rear camera");
+            Near(std::min(r0, r1), 0, "right mirror uses car-right (low-u) crop");
+            Near(std::max(r0, r1), width, "right crop width preserved");
+            Check((l0 > l1) == !flip && (r0 > r1) == !flip, "flip changes orientation only");
+        }
+    }
+    {
+        SolidInfo info{};
+        static int leftIb, rightIb;
+        info.glassIb[0] = &leftIb;
+        info.glassIb[1] = &rightIb;
+        info.glassFirsts[0] = {7};
+        info.glassFirsts[1] = {19};
+        SideMirrorView(info, 0);
+        Check(capturedCornerIb == &leftIb && capturedCornerFirst == 7, "left mirror keeps its own draw registration");
+        SideMirrorView(info, 1);
+        Check(capturedCornerIb == &rightIb && capturedCornerFirst == 19, "right mirror keeps its own draw registration");
+        const float full[8] = {0, 0, 1, 0, 0, 1, 1, 1};
+        Check(memcmp(capturedCorners, full, sizeof(full)) == 0, "side mirror crop is not applied twice in shader corners");
+    }
+    g_cfg = Config{};
     TestWheelOctants();
+    TestWheelPositionSave();
     TestDash();
     TestEditsText();
     TestLevelUpsideDown();

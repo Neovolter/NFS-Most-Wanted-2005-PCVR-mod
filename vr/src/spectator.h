@@ -23,6 +23,9 @@ struct SpectatorFrame {
 };
 
 SpectatorMode Spectator_Mode();
+// Reset invalidates the state block, but the non-pool pixel shader remains usable.
+void Spectator_Reset();
+void Spectator_Release();
 void Spectator_CycleMode();
 float* Spectator_Setting(const char* name);
 bool Spectator_Edit(const char* name, float value);

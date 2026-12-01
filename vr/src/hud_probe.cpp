@@ -209,10 +209,33 @@ double Now() {
     LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f);
     return (double)t.QuadPart / f.QuadPart;
 }
+#ifdef _MSC_VER
 bool Copy(void* dst, uintptr_t src, size_t bytes) {
     __try { memcpy(dst, (const void*)src, bytes); return true; }
     __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+#else
+bool Copy(void* dst, uintptr_t src, size_t bytes) {
+    if (!bytes) return true;
+    if (!src) return false;
+    size_t done = 0;
+    while (done < bytes) {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery((const void*)(src + done), &mbi, sizeof(mbi))) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        DWORD prot = mbi.Protect & 0xFF;
+        if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+        if (prot != PAGE_READONLY && prot != PAGE_READWRITE && prot != PAGE_WRITECOPY &&
+            prot != PAGE_EXECUTE_READ && prot != PAGE_EXECUTE_READWRITE && prot != PAGE_EXECUTE_WRITECOPY)
+            return false;
+        size_t avail = (uintptr_t)mbi.BaseAddress + mbi.RegionSize - (src + done);
+        size_t chunk = bytes - done < avail ? bytes - done : avail;
+        done += chunk;
+    }
+    memcpy(dst, (const void*)src, bytes);
+    return true;
+}
+#endif
 template<class T> T Read(uintptr_t p) { T v = {}; Copy(&v, p, sizeof(v)); return v; }
 uint32_t Hash(const char* name) {
     uint32_t h = ~0u;
@@ -283,8 +306,14 @@ bool ResolveSources() {
     return true;
 }
 uintptr_t FindPackage(uintptr_t feng, const char* name) {
+#ifdef _MSC_VER
     __try { return (uintptr_t)((void*(__thiscall*)(void*, const char*))kFind)((void*)feng, name); }
     __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+#else
+    uintptr_t probe = 0;
+    if (!feng || !name || !Copy(&probe, feng, sizeof(probe))) return 0;
+    return (uintptr_t)((void*(__thiscall*)(void*, const char*))kFind)((void*)feng, name);
+#endif
 }
 void Walk(uintptr_t list, uintptr_t package, uint32_t parent, uint32_t group, bool speedo, unsigned depth, int component = -1, float ax = 320, float ay = 240) {
     uintptr_t p = Read<uintptr_t>(list + 8);
@@ -405,10 +434,10 @@ float CanvasScale(uintptr_t instruction) {
 
 void HudProbe_Install() {
     if ((!g_cfg.hudProbe && g_cfg.dashRenderer < 0.5f) || installed) return;
-    installed = PatchCall(kCall, kAdd, &Add);
+    installed = PatchCall(kCall, kAdd, (const void*)&Add);
     if (!installed) { Log("hudprobe: incompatible AddToRenderList call, prototype inactive"); return; }
-    bool a = PatchCall(0x5917bc, 0x584800, &ClipAligned);
-    bool b = PatchCall(0x5917c7, 0x582d20, &ClipGeneral);
+    bool a = PatchCall(0x5917bc, 0x584800, (const void*)&ClipAligned);
+    bool b = PatchCall(0x5917c7, 0x582d20, (const void*)&ClipGeneral);
     Log("hud: component renderer installed; CPU clip trace aligned=%d general=%d", a, b);
 }
 
