@@ -3,7 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="${MOD_VERSION:-merged-v0.31}"
+# The release this build comes from, shown in F4 and the logs: MOD_VERSION if set (package_linux.sh
+# passes its version), otherwise git describe (a tag, commits past it, -dirty), as build.sh does.
+if [ -z "${MOD_VERSION:-}" ]; then
+    git -c core.autocrlf=true update-index -q --refresh >/dev/null 2>&1 || true
+    MOD_VERSION=$(git -c core.autocrlf=true describe --tags --always --dirty 2>/dev/null || echo dev)
+fi
+VERSION="$MOD_VERSION"
 MINGW32="i686-w64-mingw32-g++-posix"
 MINGW64="x86_64-w64-mingw32-g++-posix"
 
