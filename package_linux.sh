@@ -22,7 +22,7 @@ for ini in vr/nfsmw_vr*.ini ffb/nfsmw_ffb.ini gameplay/nfsmw_gameplay.ini; do
     cp "$ini" "dist/asi-plugins/scripts/$(basename "$ini").default"
 done
 cp release/NFSMostWanted.WidescreenFix.ini dist/asi-plugins/scripts/NFSMostWanted.WidescreenFix.ini.default
-cp release/HOW-TO-INSTALL.txt release/README.txt release/FIXES.md release/EXTRA-OPTIONS.md release/Install-ExtraOptions.ps1 \
+cp release/HOW-TO-INSTALL.txt CHANGELOG.md release/README.txt release/FIXES.md release/EXTRA-OPTIONS.md release/Install-ExtraOptions.ps1 \
    release/NFSMWExtraOptionsSettings.ini gameplay/TUNING.md \
    release/LICENSE-asi-loader.txt release/LICENSE-widescreen-fix.txt LICENSE dist/asi-plugins/
 cp gameplay/third_party/imgui/LICENSE.txt dist/asi-plugins/LICENSE-imgui.txt
@@ -36,7 +36,7 @@ cp vr/bin/nfsmw_vr_host.exe vr/bin/nfsmw_crashdump.exe ffb/build/ffbtool.exe dis
 for ini in vr/nfsmw_vr*.ini ffb/nfsmw_ffb.ini gameplay/nfsmw_gameplay.ini; do
     cp "$ini" "dist/standalone-dlls/$(basename "$ini")"
 done
-cp release/HOW-TO-INSTALL.txt release/README.txt release/FIXES.md release/EXTRA-OPTIONS.md release/Install-ExtraOptions.ps1 \
+cp release/HOW-TO-INSTALL.txt CHANGELOG.md release/README.txt release/FIXES.md release/EXTRA-OPTIONS.md release/Install-ExtraOptions.ps1 \
    release/NFSMWExtraOptionsSettings.ini gameplay/TUNING.md LICENSE dist/standalone-dlls/
 cp gameplay/third_party/imgui/LICENSE.txt dist/standalone-dlls/LICENSE-imgui.txt
 cp -a drivermod dist/standalone-dlls/

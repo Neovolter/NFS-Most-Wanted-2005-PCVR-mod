@@ -1,5 +1,7 @@
 Most Wanted 2005 Immersion Pack Mod - VR, force feedback, gameplay (H-pattern shifter + clutch and more)
-https://github.com/cook1e0/mw2005-immersion-pack
+https://github.com/Neovolter/NFS-Most-Wanted-2005-PCVR-mod
+Merged version, forked from https://github.com/cook1e0/mw2005-immersion-pack (original, by cook1e0)
+with https://github.com/spinesplitter/nfsmw05-mod v0.31 (by spinesplitter). See CHANGELOG.md.
 
 Needs speed.exe v1.3. The mods are .asi plugins loaded by Ultimate ASI Loader (dinput8.dll),
 the same loader the widescreen fix and most other NFS mods use.

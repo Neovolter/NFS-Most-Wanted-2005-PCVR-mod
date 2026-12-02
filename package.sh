@@ -56,7 +56,7 @@ if [ -n "$NFSMW_SETTINGS" ] && [ -z "$NFSMW_NO_SETTINGS" ]; then
         fi
     done
 fi
-cp release/README.txt release/FIXES.md gameplay/TUNING.md release/LICENSE-asi-loader.txt release/LICENSE-widescreen-fix.txt LICENSE "$OUT/"
+cp release/README.txt release/HOW-TO-INSTALL.txt CHANGELOG.md release/FIXES.md gameplay/TUNING.md release/LICENSE-asi-loader.txt release/LICENSE-widescreen-fix.txt LICENSE "$OUT/"
 cp -a drivermod "$OUT/"
 cp gameplay/third_party/imgui/LICENSE.txt "$OUT/LICENSE-imgui.txt"
 for required in Install-ExtraOptions.ps1 EXTRA-OPTIONS.md \
