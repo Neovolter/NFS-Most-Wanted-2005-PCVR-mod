@@ -204,12 +204,15 @@ See the next section.
 
 ### For people who build the mod
 - **Linux build.** `build_linux.sh` and `package_linux.sh` build all three mods on Linux with
-  MinGW-w64. The VR mod now compiles with GCC as well as Visual Studio.
+  MinGW-w64. The VR mod now compiles with GCC as well as Visual Studio. The zips and the version
+  shown in F4 are named after the latest git tag, and the ASI-plugin zip includes the widescreen
+  fix (pass its folder to `package_linux.sh`).
 - **Newer compilers.** The Windows build scripts work with GCC 16.
 - **About 20 new automated test files** cover settings parsing, bindings, menus, the HUD, race
   start, mirrors, the spectator view, device resets and headset failures.
 - **Release zips** include `HOW-TO-INSTALL.txt` and this file. A standalone-DLL zip (no ASI
-  loader needed) is offered next to the usual ASI-plugin zip.
+  loader needed) is offered next to the usual ASI-plugin zip. It has no widescreen fix, which the
+  VR mod needs, so VR players should use the ASI-plugin zip.
 
 ---
 

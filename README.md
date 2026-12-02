@@ -20,9 +20,10 @@ it is built on.
 ## Install
 
 1. Download a zip from the [latest release](https://github.com/Neovolter/NFS-Most-Wanted-2005-PCVR-mod/releases/latest):
-   the `asi-plugins` zip (recommended, uses the ASI loader below) or the `standalone-dlls` zip (no
-   loader: the mods as `d3d9.dll`, `dinput8.dll` and `dsound.dll`). `HOW-TO-INSTALL.txt` in the
-   zip has the short version of these steps.
+   the `asi-plugins` zip (recommended, uses the ASI loader below, and has the widescreen fix that
+   VR needs) or the `standalone-dlls` zip (no loader: the mods as `d3d9.dll`, `dinput8.dll` and
+   `dsound.dll`; without the widescreen fix, so for VR use the `asi-plugins` zip).
+   `HOW-TO-INSTALL.txt` in the zip has the short version of these steps.
 2. Copy `dinput8.dll` ([Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader))
    next to `speed.exe`. Skip this if you already have it, e.g. from the
    [widescreen fix](https://github.com/ThirteenAG/WidescreenFixesPack/releases/tag/nfsmw).
@@ -64,7 +65,7 @@ The VR mod also saves `nfsmw_crash.dmp` and `nfsmw_crash.txt` after an unhandled
 [crash diagnostics](vr/README.md#crash-diagnostics). Existing ini files enable this by default.
 
 **The [widescreen fix](https://github.com/ThirteenAG/WidescreenFixesPack/releases/tag/nfsmw)**
-(ThirteenAG, MIT) ships in the zip, because the VR mod sets the game's physics rate through its
+(ThirteenAG, MIT) ships in the zip (the `asi-plugins` one), because the VR mod sets the game's physics rate through its
 `SimRate` setting. With `SimRate = -1` the physics runs at the monitor's refresh rate. After a
 second in the headset, the VR mod changes it to a multiple of the headset's rate (72 Hz -> 144),
 and the new rate applies from the next start. About the fix itself:
@@ -87,7 +88,10 @@ and the new rate applies from the next start. About the fix itself:
   copies into `C:\Games\NFSMW`, or `$NFSMW_DIR`: as `scripts\nfsmw_*.asi` if that is installed,
   otherwise as the proxy DLL).
 - Linux: `./build_linux.sh` cross-compiles all three mods with MinGW-w64
-  (`i686-w64-mingw32-g++-posix` and `x86_64-w64-mingw32-g++-posix`); `./package_linux.sh` packs them.
+  (`i686-w64-mingw32-g++-posix` and `x86_64-w64-mingw32-g++-posix`).
+  `./package_linux.sh path/to/NFSMostWanted.WidescreenFix [v0.32]` builds them and writes
+  `dist/nfsmw-merged-<version>-asi-plugins.zip` (with the widescreen fix) and
+  `...-standalone-dlls.zip`; the version defaults to the latest git tag.
 - Release zip: build all three, then
   `./package.sh path/to/Ultimate-ASI-Loader/dinput8.dll v0.32.0 path/to/NFSMostWanted.WidescreenFix`
   (the x86 loader, the version being released and the extracted widescreen fix) writes

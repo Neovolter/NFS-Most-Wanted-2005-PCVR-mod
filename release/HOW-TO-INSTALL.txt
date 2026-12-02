@@ -1,5 +1,5 @@
-NFS Most Wanted (2005) Merged Immersion Pack (v0.31 Merged)
-============================================================
+NFS Most Wanted (2005) Merged Immersion Pack v0.32
+==================================================
 
 What is inside this pack?
 -------------------------
@@ -19,13 +19,17 @@ This release combines all unique features and fixes from:
 
 Which folder should you use?
 ----------------------------
-Option A: "asi-plugins" (RECOMMENDED if you use Ultimate ASI Loader + Widescreen Fix)
-1. Make sure Ultimate ASI Loader (dinput8.dll) and NFSMostWanted.WidescreenFix
-   are installed in your game folder (next to speed.exe).
+Option A: "asi-plugins" (RECOMMENDED, and the one to use for VR)
+1. Make sure Ultimate ASI Loader (dinput8.dll) is installed in your game folder
+   (next to speed.exe). The widescreen fix's own download includes it.
 2. Copy everything inside "asi-plugins\" into your game folder (next to speed.exe):
    - nfsmw_vr_host.exe, nfsmw_crashdump.exe, ffbtool.exe go next to speed.exe
    - scripts\nfsmw_vr.asi, scripts\nfsmw_ffb.asi, scripts\nfsmw_gameplay.asi
      and the .ini.default files go inside the "scripts\" folder.
+   - scripts\NFSMostWanted.WidescreenFix.asi and .tpk: ThirteenAG's widescreen
+     fix, which the VR mod needs (it sets the game's physics rate for the
+     headset through the fix's ini). Already have the fix? Keep your own
+     NFSMostWanted.WidescreenFix.ini.
    (Your existing .ini settings files will NOT be overwritten.)
 
 Option B: "standalone-dlls" (No ASI Loader required)
@@ -33,6 +37,9 @@ Option B: "standalone-dlls" (No ASI Loader required)
    next to speed.exe (d3d9.dll, dinput8.dll, dsound.dll, .exe helpers, and .ini files).
    Note: If you already have Ultimate ASI Loader's dinput8.dll next to speed.exe,
    use Option A instead so you don't overwrite the loader.
+   Note: this pack has no widescreen fix (it needs the ASI loader). Without it the
+   VR mod can't set the game's physics rate or shadow size for the headset:
+   for VR, use Option A.
 
 
 First-time setup in game
