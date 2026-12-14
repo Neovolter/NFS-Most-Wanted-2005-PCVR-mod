@@ -4,9 +4,16 @@ $taskVr = Join-Path $taskRepo 'vr'
 $taskOutput = Join-Path $taskRepo 'dist\validation\crash-capture'
 New-Item -ItemType Directory -Force -Path $taskOutput | Out-Null
 $taskBuild = Join-Path $taskOutput 'build-tests.cmd'
+$taskVcDir = @(
+    'C:\Program Files (x86)\Microsoft Visual Studio\2017\BuildTools\VC\Auxiliary\Build',
+    'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build',
+    'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build',
+    'C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build'
+) | Where-Object { Test-Path (Join-Path $_ 'vcvars32.bat') } | Select-Object -First 1
+if (-not $taskVcDir) { throw 'vcvars32.bat not found - install Visual Studio Build Tools' }
 @"
 @echo off
-call "C:\Program Files (x86)\Microsoft Visual Studio\2017\BuildTools\VC\Auxiliary\Build\vcvars32.bat" >nul || exit /b 1
+call "$taskVcDir\vcvars32.bat" >nul || exit /b 1
 cd /d "$taskVr"
 cl /nologo /EHsc /std:c++17 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /Fo"$taskOutput\\" /Fe"$taskOutput\crash_tests.exe" tests\crash_tests.cpp src\common.cpp src\crash.cpp /link dbghelp.lib user32.lib || exit /b 1
 "@ | Set-Content -LiteralPath $taskBuild -Encoding ascii

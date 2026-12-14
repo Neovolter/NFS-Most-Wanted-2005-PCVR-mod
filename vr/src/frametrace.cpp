@@ -11,6 +11,7 @@ namespace {
 constexpr double kTraceSeconds = 30.0;
 constexpr int kMaxRows = 4096;                 // 30 s at up to ~136 fps
 constexpr uintptr_t kSimTime = 0x9885D8;       // float: the game's time (Sim::GetTime), steps with its physics
+constexpr uintptr_t kSimStepCount = 0x9885D4;  // uint32: Sim::step count, incremented with Sim::GetTime
 enum { TS_EYE0_BEGIN, TS_EYE0_END, TS_EYE1_BEGIN, TS_EYE1_END, TS_FRAME_END, TS_COUNT };
 
 struct Row {
@@ -22,6 +23,7 @@ struct Row {
     double gpuEye[2];                // each eye's scene on the GPU (ms, -1 unknown)
     double gpuFrame;                 // the first eye's start to the frame's last command, on the GPU (ms)
     float simStep;                   // game time this frame (s): the physics steps it covers
+    uint32_t physicsSteps;           // Sim::step count advanced this frame
     int envFaces;                    // reflection cube faces drawn (bit per face)
     int rearView;                    // the rear view drawn
     int shadow;                      // 0 per eye, 1 shared (the second eye's pass dropped), 2 sharing paused
@@ -35,6 +37,7 @@ struct {
     Row* rows = nullptr;
     Row cur{};
     float lastSim = 0;
+    uint32_t lastStep = 0;
     IDirect3DDevice9* dev = nullptr;
     IDirect3DQuery9* ts[TS_COUNT] = {};
     IDirect3DQuery9* disjoint = nullptr;
@@ -84,8 +87,8 @@ DWORD WINAPI WriteCsv(LPVOID p) {
             for (int k = 0; k < 6; k++) faces += r.envFaces >> k & 1;
             fprintf(f, "%.4f,%.3f,%.3f", r.t, r.frame, r.game);
             for (int k = 0; k < PROF_COUNT; k++) fprintf(f, ",%.3f", r.phase[k]);
-            fprintf(f, ",%.3f,%.3f,%u,%u,%.3f,%.3f,%.3f,%.5f,%.0f,%d,%d,%d,%d,%d\n", r.eyeCpu[0], r.eyeCpu[1], r.draws[0],
-                    r.draws[1], r.gpuEye[0], r.gpuEye[1], r.gpuFrame, r.simStep, r.simStep > 0 ? r.simStep / 0.00971f : 0.0f,
+            fprintf(f, ",%.3f,%.3f,%u,%u,%.3f,%.3f,%.3f,%.5f,%u,%d,%d,%d,%d,%d\n", r.eyeCpu[0], r.eyeCpu[1], r.draws[0],
+                    r.draws[1], r.gpuEye[0], r.gpuEye[1], r.gpuFrame, r.simStep, r.physicsSteps,
                     r.envFaces, faces, r.rearView, r.shadow, r.probe);
         }
         fclose(f);
@@ -145,6 +148,7 @@ void Trace_KeyCheck(int vk, IDirect3DDevice9* dev) {
     s.start = D3D_ProfNow();
     s.cur = Row{};
     s.lastSim = *(float*)kSimTime;
+    s.lastStep = *(uint32_t*)kSimStepCount;
     if (s.disjoint) s.disjoint->Issue(D3DISSUE_BEGIN);
     Log("trace: recording %.0f s of frames", kTraceSeconds);
 }
@@ -209,8 +213,11 @@ void Trace_Frame(const double* phases, int count, double frame, double game) {
     r.game = game * 1000.0;
     for (int i = 0; i < PROF_COUNT && i < count; i++) r.phase[i] = phases[i] * 1000.0;
     float sim = *(float*)kSimTime;
+    uint32_t step = *(uint32_t*)kSimStepCount;
     r.simStep = sim - s.lastSim;
+    r.physicsSteps = step - s.lastStep;
     s.lastSim = sim;
+    s.lastStep = step;
     Game_TraceInfo(&r.envFaces, &r.rearView, &r.shadow);
     if (s.n < kMaxRows) s.rows[s.n++] = r;
     s.cur = Row{};

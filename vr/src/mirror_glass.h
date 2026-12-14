@@ -7,6 +7,7 @@
 // about 0.13..0.24 m wide and 0.08..0.14 m high, facing back and a little outward.
 #pragma once
 #include "vrmath.h"
+#include <cmath>
 #include <math.h>
 #include <algorithm>
 #include <vector>
@@ -30,6 +31,35 @@ inline V3 Norm(V3 a) {
 }
 
 enum class GlassKind { Side, RearView };
+
+struct UvRect {
+    float u0, v0, u1, v1;
+};
+
+// Crop a source rectangle to match the mirror glass's aspect ratio without distorting its image.
+inline UvRect FitUvRect(float u0, float v0, float u1, float v1, float sourceAspect, float glassAspect) {
+    UvRect r{u0, v0, u1, v1};
+    float du = fabsf(u1 - u0), dv = fabsf(v1 - v0);
+    if (!(du > 0) || !(dv > 0) || !(sourceAspect > 0) || !(glassAspect > 0) ||
+        !std::isfinite(sourceAspect) || !std::isfinite(glassAspect))
+        return r;
+
+    float imageAspect = sourceAspect * du / dv;
+    if (imageAspect > glassAspect) {
+        float fitted = dv * glassAspect / sourceAspect;
+        float centre = (u0 + u1) * 0.5f;
+        float sign = u1 >= u0 ? 1.0f : -1.0f;
+        r.u0 = centre - sign * fitted * 0.5f;
+        r.u1 = centre + sign * fitted * 0.5f;
+    } else if (imageAspect < glassAspect) {
+        float fitted = du * sourceAspect / glassAspect;
+        float centre = (v0 + v1) * 0.5f;
+        float sign = v1 >= v0 ? 1.0f : -1.0f;
+        r.v0 = centre - sign * fitted * 0.5f;
+        r.v1 = centre + sign * fitted * 0.5f;
+    }
+    return r;
+}
 
 // A triangle found facing back: its points, that normal, its area.
 struct GlassTri {

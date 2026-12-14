@@ -160,6 +160,16 @@ static void TestDebugRepairKeepsMenuOwner() {
     Expect(!g_inputBlocked, "closing the menu after debug repair releases its block");
 }
 
+static void TestDebugRepairReleasesNoOtherOwner() {
+    ResetWorld();
+    *(bool*)(g_engine + 0x1A4) = true;
+    g_inputBlocked = true;
+    s.inputBlockClaimed = true;
+    g_snapshot.repairs = 1;
+    PlayerEngineStep(g_engine);
+    Expect(!g_inputBlocked, "debug repair releases a blown/totaled car after repair");
+}
+
 static void TestExternalBlockIsNotClaimed() {
     ResetWorld();
     g_inputBlocked = true;
@@ -176,6 +186,7 @@ int main() {
     TestMissingInputDoesNotLeaveStaleOwner();
     TestOverlappingOwners();
     TestDebugRepairKeepsMenuOwner();
+    TestDebugRepairReleasesNoOtherOwner();
     TestExternalBlockIsNotClaimed();
     std::printf("input block ownership: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

@@ -43,7 +43,10 @@ const char* IniPath() { return ""; }
 void ConfigFile(const char* name, char* out, bool) {
     std::snprintf(out, 260, "%s", name ? name : "");
 }
-void IniSave_Queue(const std::vector<IniWrite>&) {}
+std::vector<IniWrite> g_savedWrites;
+void IniSave_Queue(const std::vector<IniWrite>& writes) {
+    g_savedWrites.insert(g_savedWrites.end(), writes.begin(), writes.end());
+}
 void IniSave_Flush() {}
 InputSnapshot Input_Get() { return {}; }
 void Input_BeginCapture() {}
@@ -74,7 +77,8 @@ std::string Physics_Section() { return {}; }
 void Physics_UseShared() {}
 void Physics_UseOwn() {}
 void Physics_UseGroup(const std::string&) {}
-std::vector<std::string> Physics_Groups() { return {}; }
+static std::vector<std::string> g_testGroups;
+std::vector<std::string> Physics_Groups() { return g_testGroups; }
 std::vector<std::string> Physics_GroupCars(const std::string&) { return {}; }
 std::string Physics_NewGroup() { return {}; }
 float Physics_GroupValue(const std::string&, const float*) { return 0.0f; }
@@ -364,6 +368,89 @@ static bool TestNavigation() {
     return true;
 }
 
+static bool TestModalStateNavigation() {
+    const int controls = PageByKey("CONTROLS");
+    const int bind = PageItem(controls, "Accelerate");
+    const int vr = PageByKey("VR");
+    s_menu = {};
+    int vrLink = -1;
+    for (int row : PageRows())
+        if (kItems[row].kind == LINK && std::strcmp(kItems[row].section, "VR") == 0) vrLink = row;
+    CHECK(controls >= 0 && bind > controls && vr > 0 && vrLink > 0);
+
+    for (const char* child : {"ADJUST DASHBOARD", "TRIANGLE EDITOR"}) {
+        s_menu = {};
+        s_menu.open = true;
+        s_menu.page = controls;
+        s_menu.sel = bind;
+        Change(bind, +1);
+        CHECK(s_menu.capture == bind);
+
+        Change(vrLink, +1);
+        CHECK(s_menu.page == vr);
+        CHECK(s_menu.capture == -1);
+
+        int childLink = -1;
+        for (int row : PageRows())
+            if (kItems[row].kind == LINK && std::strcmp(kItems[row].section, child) == 0) childLink = row;
+        CHECK(childLink > vr);
+        Change(childLink, +1);
+        CHECK(s_menu.page == PageByKey(child));
+
+        InputSnapshot in;
+        UpdateMenu(in, true);
+        in.menuNav[2] = 1;
+        UpdateMenu(in, true);
+        CHECK(s_menu.page == vr);
+    }
+
+    const int groups = PageByKey("GROUPS");
+    const int rename = PageItem(groups, "GroupRename");
+    CHECK(groups >= 0 && rename > groups);
+    g_testGroups = {"TestGroup"};
+    g_cfg.classicMenu = false;
+    s_menu = {};
+    s_menu.open = true;
+    s_menu.page = groups;
+    s_menu.sel = rename;
+    s_menu.group = "TestGroup";
+    Change(rename, +1);
+    CHECK(s_menu.renaming == rename && s_typed.active);
+
+    Change(vrLink, +1);
+    CHECK(s_menu.page == vr);
+    CHECK(s_menu.renaming == -1 && !s_typed.active);
+    g_testGroups.clear();
+    return true;
+}
+
+// The mirrors' reflection shader switch: F4 > VR has a row for [VR] MirrorShaders, the same key the
+// mod's ini ships, and it is one of the rows a page reset leaves alone: it says how the game is
+// played rather than a taste, and a VR build that cannot patch the game would otherwise rewrite the
+// player's setting. It is still in [VR]'s default list, the value the running mod provides, so the
+// row's own reset arrow has somewhere to go.
+static bool TestMirrorShadersRow() {
+    const int vr = PageByKey("VR");
+    const int row = PageItem(vr, "MirrorShaders");
+    CHECK(row > vr);
+    CHECK(std::strcmp(kExt[VR_MIRRORSHADERS].key, "MirrorShaders") == 0);
+    CHECK(kExt[VR_MIRRORSHADERS].mod == MOD_VR);
+    CHECK(kExt[VR_MIRRORSHADERS].def == 1.0f);
+    CHECK(std::strcmp(kExt[VR_REARVIEWEVERY].key, "RearViewEvery") == 0);
+    CHECK(kExt[VR_REARVIEWEVERY].def == 2.0f);
+    CHECK(ExtIndex(kItems[row].value) == VR_MIRRORSHADERS);
+    CHECK(KeptOnReset(kItems[row]));
+    // Closing the menu saves every setting whose row is on some page. If the running mod did not
+    // hand over has only the menu's placeholder (here: the shipped default), so it must not be
+    // written: a VR build without the patch would read 1 back as the player having asked for it.
+    g_savedWrites.clear();
+    Save();
+    bool written = false;
+    for (const IniWrite& w : g_savedWrites)
+        if (std::strcmp(w.key.c_str(), "MirrorShaders") == 0) written = true;
+    CHECK(!written);
+    return true;
+}
 static bool TestPreviewReadOnly() {
     const int engine = PageByKey("ENGINE");
     const int wear = PageItem(engine, "EngineWear");
@@ -486,6 +573,12 @@ int main() {
 
     if (!TestNavigation()) return 2;
     std::puts("PASS menu link integrity and deterministic back navigation");
+
+    if (!TestModalStateNavigation()) return 3;
+    std::puts("PASS page navigation cancels binding capture and rename state");
+
+    if (!TestMirrorShadersRow()) return 3;
+    std::puts("PASS the mirrors' reflection shader switch and its page reset");
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();

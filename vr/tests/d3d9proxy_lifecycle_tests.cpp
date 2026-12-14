@@ -33,15 +33,24 @@ static void WINAPI ProxyTestOutputDebugStringA(LPCSTR);
 #undef Log
 
 Config g_cfg;
+static bool g_hudComponentsReady;
+static IDirect3DTexture9* g_hudComponentTex[DASH_EL_COUNT];
+static float g_hudComponentCoverage[DASH_EL_COUNT][4];
+static float g_hudCanvasExtra;
+static float g_hudCanvasShift[DASH_EL_COUNT];
+static IDirect3DTexture9* g_hudRemaining;
+static IDirect3DSurface9* g_hudRemainingSurface;
 float g_steeringWheelAngle, g_cockpitHandbrake, g_cockpitShiftUp, g_cockpitShiftDown;
 float g_seatInput[4];
 const char* const kDashElKey[6] = {};
 void LogInit(const char*) {}
 void LoadConfig() {}
+int SimRateTargetForHeadset(float hz) { return (int)hz; }
 const char* GameDir() { return ""; }
 void ConfigFile(const char*, char* out, bool) { if (out) *out = '\0'; }
 bool Game_ValidateHooks() { return true; }
 bool Game_InstallHooks() { return true; }
+bool Game_MirrorShaderPatchOk() { return true; }
 bool Game_StereoThisFrame() { return false; }
 void Game_RenderedFov(float* x, float* y) { *x = *y = 1.0f; }
 void Game_EndOfFrame() {}
@@ -86,12 +95,20 @@ void HudProbe_End(IDirect3DDevice9*) {}
 void HudProbe_RequestCapture() {}
 void HudProbe_Release() {}
 IDirect3DTexture9* HudProbe_Texture() { return nullptr; }
-bool HudComponents_Ready() { return false; }
-IDirect3DTexture9* HudComponents_Texture(int) { return nullptr; }
-IDirect3DSurface9* HudComponents_Remaining() { return nullptr; }
-bool HudComponents_Coverage(int, float* const) { return false; }
-float HudCanvasExtra() { return 0.0f; }
-float HudCanvasShift(int) { return 0.0f; }
+bool HudComponents_Ready() { return g_hudComponentsReady; }
+IDirect3DTexture9* HudComponents_Texture(int element) {
+    return element >= 0 && element < DASH_EL_COUNT ? g_hudComponentTex[element] : nullptr;
+}
+IDirect3DSurface9* HudComponents_Remaining() { return g_hudRemainingSurface; }
+bool HudComponents_Coverage(int element, float* const out) {
+    if (element < 0 || element >= DASH_EL_COUNT || !g_hudComponentTex[element]) return false;
+    std::memcpy(out, g_hudComponentCoverage[element], sizeof(g_hudComponentCoverage[element]));
+    return true;
+}
+float HudCanvasExtra() { return g_hudCanvasExtra; }
+float HudCanvasShift(int element) {
+    return element >= 0 && element < DASH_EL_COUNT ? g_hudCanvasShift[element] : 0.0f;
+}
 
 static int crashWrites;
 static std::string crashText, debugText;
@@ -469,13 +486,15 @@ static void TestCrashHandler() {
     std::puts("VEH: null/non-AV filtering, bounded OS data, no logger/stack access and reentrancy guard passed");
 }
 
+static int goodLine;
 static void Good(HRESULT hr) {
     if (FAILED(hr)) {
-        std::fprintf(stderr, "D3D failure 0x%08lx\n", hr);
+        std::fprintf(stderr, "D3D failure 0x%08lx at line %d\n", hr, goodLine);
         std::fflush(stderr);
         std::abort();
     }
 }
+#define Good(hr) (goodLine = __LINE__, Good(hr))
 
 static constexpr DWORD kHudStates[] = {
     D3DRS_COLORWRITEENABLE, D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_BLENDOPALPHA,
@@ -488,6 +507,254 @@ static bool SameHudState(IDirect3DDevice9* dev, const DWORD* values) {
     DWORD now[5];
     ReadHudState(dev, now);
     return std::memcmp(now, values, sizeof(now)) == 0;
+}
+
+static void TestGpuDashboardComponentRelocation(IDirect3DDevice9Ex* dev) {
+    constexpr UINT W = 64, H = 64;
+    constexpr DWORD magenta = D3DCOLOR_XRGB(255, 0, 255);
+    constexpr DWORD blue = D3DCOLOR_XRGB(0, 0, 255);
+    Config savedConfig = g_cfg;
+    float savedMenu = s_uiMenuOpen;
+    bool savedDash = s_dashThisFrame, savedHud = s_hudValid;
+    UINT savedEyeW = s_eyeW, savedEyeH = s_eyeH;
+    Good(dev->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+                            D3DPOOL_DEFAULT, &s_eyeTex[2], nullptr));
+    Good(s_eyeTex[2]->GetSurfaceLevel(0, &s_eyeSurf[2]));
+    s_eyeW = W;
+    s_eyeH = H;
+    IDirect3DSurface9* readback = nullptr;
+    IDirect3DSurface9* sampleTarget = nullptr;
+    IDirect3DSurface9* componentSurface = nullptr;
+    Good(dev->CreateTexture(16, 16, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+                            D3DPOOL_DEFAULT, &g_hudComponentTex[0], nullptr));
+    Good(g_hudComponentTex[0]->GetSurfaceLevel(0, &componentSurface));
+    Good(dev->ColorFill(componentSurface, nullptr, magenta));
+    Good(dev->CreateTexture(W, H, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+                            D3DPOOL_DEFAULT, &g_hudRemaining, nullptr));
+    Good(g_hudRemaining->GetSurfaceLevel(0, &g_hudRemainingSurface));
+    Good(dev->ColorFill(g_hudRemainingSurface, nullptr, blue));
+    Good(dev->CreateOffscreenPlainSurface(W, H, D3DFMT_A8R8G8B8,
+                                          D3DPOOL_SYSTEMMEM, &readback, nullptr));
+    Good(dev->CreateRenderTarget(W, H, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE,
+                                 0, FALSE, &sampleTarget, nullptr));
+    const float coverage[4] = {0.25f, 0.25f, 0.75f, 0.75f};
+    std::memcpy(g_hudComponentCoverage[0], coverage, sizeof(coverage));
+    g_hudComponentsReady = true;
+    g_cfg.dashAutoCrop = false;
+    s_uiMenuOpen = 0;
+    s_hudValid = true;
+    s_dashThisFrame = true;
+    Good(dev->ColorFill(s_eyeSurf[2], nullptr, magenta));
+    CHECK(EnsureDash());
+    ComposeDash();
+
+    auto pixel = [&](IDirect3DSurface9* surface, UINT x, UINT y) {
+        RECT source = {(LONG)x, (LONG)y, (LONG)x + 1, (LONG)y + 1};
+        Good(dev->StretchRect(surface, &source, sampleTarget, nullptr, D3DTEXF_NONE));
+        Good(dev->GetRenderTargetData(sampleTarget, readback));
+        D3DLOCKED_RECT locked = {};
+        Good(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY));
+        DWORD value = *(const DWORD*)((const BYTE*)locked.pBits + (H / 2) * locked.Pitch + (W / 2) * sizeof(DWORD));
+        readback->UnlockRect();
+        return value;
+    };
+    CHECK(s_el[0].ok);
+    CHECK((pixel(s_dashSurf, 16, 16) & 0x00ffffff) == (magenta & 0x00ffffff));
+    DWORD relocated = pixel(s_eyeSurf[2], W / 2, H / 2);
+    std::printf("relocated HUD source pixel: 0x%08lx (must be transparent)\n", relocated);
+    CHECK(relocated == 0);
+    CHECK((pixel(s_eyeSurf[2], 2, 2) & 0x00ffffff) == (blue & 0x00ffffff));
+    Good(dev->ColorFill(s_eyeSurf[2], nullptr, magenta));
+    RECT clearRect = {16, 16, 48, 48};
+    ClearHudRect(clearRect);
+    relocated = pixel(s_eyeSurf[2], W / 2, H / 2);
+    std::printf("direct HUD clear pixel: 0x%08lx (must be transparent)\n", relocated);
+    CHECK(relocated == 0);
+
+    g_hudCanvasExtra = 640;
+    g_hudComponentsReady = true;
+    Good(dev->ColorFill(s_eyeSurf[2], nullptr, magenta));
+    s_dashThisFrame = true;
+    ComposeDash();
+    CHECK(pixel(s_eyeSurf[2], 16, 16) == 0);
+    CHECK((pixel(s_eyeSurf[2], 40, 16) & 0x00ffffff) == (blue & 0x00ffffff));
+    g_hudCanvasExtra = 0;
+
+    g_hudComponentsReady = false;
+    for (int i = 0; i < DASH_EL_COUNT; ++i) s_dashBox[i] = {};
+    s_dashBox[0] = {coverage[0], coverage[1], coverage[2], coverage[3], 0, true};
+    Good(dev->ColorFill(s_eyeSurf[2], nullptr, magenta));
+    s_dashThisFrame = true;
+    ComposeDash();
+    CHECK(s_el[0].ok);
+    relocated = pixel(s_eyeSurf[2], W / 2, H / 2);
+    std::printf("fallback HUD source pixel: 0x%08lx (must be transparent)\n", relocated);
+    CHECK(relocated == 0);
+    CHECK((pixel(s_eyeSurf[2], 2, 2) & 0x00ffffff) == (magenta & 0x00ffffff));
+
+    g_hudComponentsReady = false;
+    g_hudComponentTex[0]->Release();
+    g_hudComponentTex[0] = nullptr;
+    g_hudRemainingSurface->Release();
+    g_hudRemainingSurface = nullptr;
+    g_hudRemaining->Release();
+    g_hudRemaining = nullptr;
+    componentSurface->Release();
+    sampleTarget->Release();
+    readback->Release();
+    s_eyeSurf[2]->Release();
+    s_eyeSurf[2] = nullptr;
+    s_eyeTex[2]->Release();
+    s_eyeTex[2] = nullptr;
+    s_eyeW = savedEyeW;
+    s_eyeH = savedEyeH;
+    ReleaseDash();
+    s_dashThisFrame = savedDash;
+    s_hudValid = savedHud;
+    s_uiMenuOpen = savedMenu;
+    g_cfg = savedConfig;
+}
+
+static void TestGpuDashboardReflectionOrder(IDirect3DDevice9Ex* dev) {
+    constexpr UINT W = 64, H = 64;
+    constexpr DWORD green = D3DCOLOR_XRGB(0, 255, 0);
+    constexpr DWORD red = D3DCOLOR_XRGB(255, 0, 0);
+    Config savedConfig = g_cfg;
+    float savedMenu = s_uiMenuOpen;
+    IDirect3DSurface9* previous = nullptr;
+    Good(dev->GetRenderTarget(0, &previous));
+    if (!EnsureDash()) {
+        CHECK(false);
+        previous->Release();
+        return;
+    }
+    Good(dev->ColorFill(s_dashSurf, nullptr, green));
+    Good(dev->CreateTexture(256, 256, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+                            D3DPOOL_DEFAULT, &s_mirrorRaw, nullptr));
+    Good(s_mirrorRaw->GetSurfaceLevel(0, &s_mirrorRawSurf));
+    Good(dev->ColorFill(s_mirrorRawSurf, nullptr, red));
+    s_mirrorRawValid = true;
+    IDirect3DSurface9* target = nullptr;
+    IDirect3DSurface9* readback = nullptr;
+    IDirect3DSurface9* depth = nullptr;
+    IDirect3DSurface9* previousDepth = nullptr;
+    Good(dev->CreateRenderTarget(W, H, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE,
+                                 0, FALSE, &target, nullptr));
+    Good(dev->CreateOffscreenPlainSurface(W, H, D3DFMT_A8R8G8B8,
+                                          D3DPOOL_SYSTEMMEM, &readback, nullptr));
+    Good(dev->CreateDepthStencilSurface(W, H, D3DFMT_D24S8, D3DMULTISAMPLE_NONE,
+                                        0, TRUE, &depth, nullptr));
+    dev->GetDepthStencilSurface(&previousDepth);
+    Good(dev->SetDepthStencilSurface(depth));
+    Good(dev->SetRenderTarget(0, target));
+    D3DVIEWPORT9 viewport = {0, 0, W, H, 0.0f, 1.0f};
+    Good(dev->SetViewport(&viewport));
+    Good(dev->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 255), 1.0f, 0));
+
+    g_cfg.dashAdjust = 0;
+    g_cfg.dashBox = 0;
+    g_cfg.dashGlass = 0;
+    g_cfg.dashReflect = 1;
+    g_cfg.dashZoom = 4;
+    g_cfg.dashScreenW = 0.27f;
+    g_cfg.dashScreenH = 0.135f;
+    g_cfg.dashGlassDepth = 0.01f;
+    g_cfg.dashAutoCrop = false;
+    s_uiMenuOpen = 0;
+    for (int i = 0; i < DASH_EL_COUNT; ++i) {
+        g_cfg.dashEl[i][0] = g_cfg.dashEl[i][1] = 0;
+        g_cfg.dashEl[i][2] = 1;
+        const float crop[4] = {0, 0, 0.1f, 0.1f};
+        std::memcpy(g_cfg.dashCrop[i], crop, sizeof(crop));
+        s_el[i] = {true, 0, 0, 0.1f, 0.1f, 0, 0, 1, 1};
+    }
+    const float view[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const float proj[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0};
+    const float origin[3] = {0, 0, 1};
+    const float right[3] = {1, 0, 0};
+    const float up[3] = {0, 1, 0};
+    const float toEye[3] = {0, 0, -1};
+    D3D_BeginDashEye(true, view, proj);
+    D3D_AddDash((void*)1, origin, right, up, toEye);
+    CHECK(SavedStateBlock() != nullptr);
+    Good(dev->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 255), 1.0f, 0));
+    SetPanelState(s_dashEye.view, s_dashEye.proj);
+    Good(dev->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE));
+    PanelVertex direct[6];
+    const float directUv[4] = {0, 0, 1, 1};
+    PanelQuad(0, 0, 0.1f, 0.1f, 0.001f, directUv, direct);
+    SetPicture();
+    Good(dev->BeginScene());
+    HRESULT directHr = dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, direct, sizeof(PanelVertex));
+    Good(dev->EndScene());
+    Good(dev->GetRenderTargetData(target, readback));
+    D3DLOCKED_RECT directLocked = {};
+    Good(readback->LockRect(&directLocked, nullptr, D3DLOCK_READONLY));
+    DWORD directPixel = *(const DWORD*)((const BYTE*)directLocked.pBits + (H / 2) * directLocked.Pitch + (W / 2) * sizeof(DWORD));
+    readback->UnlockRect();
+    std::printf("direct panel draw: hr=0x%08lx pixel=0x%08lx vertex=%.3f %.3f %.3f\n",
+                directHr, directPixel, direct[0].x, direct[0].y, direct[0].z);
+    CHECK((directPixel & 0x00ffffff) == (green & 0x00ffffff));
+    auto drawPixel = [&](bool depthTest) {
+        Good(dev->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER,
+                        D3DCOLOR_XRGB(0, 0, 255), 1.0f, 0));
+        Good(dev->BeginScene());
+        DrawDash(depthTest);
+        Good(dev->EndScene());
+        Good(dev->GetRenderTargetData(target, readback));
+        D3DLOCKED_RECT locked = {};
+        Good(readback->LockRect(&locked, nullptr, D3DLOCK_READONLY));
+        DWORD value = *(const DWORD*)((const BYTE*)locked.pBits + (H / 2) * locked.Pitch + (W / 2) * sizeof(DWORD));
+        readback->UnlockRect();
+        return value;
+    };
+    for (int i = 0; i < DASH_EL_COUNT; ++i) {
+        g_cfg.dashEl[i][2] = 0;
+        s_el[i].ok = false;
+    }
+    g_cfg.dashReflect = 0;
+    DWORD pixel = drawPixel(false);
+    std::printf("dashboard without reflection: 0x%08lx (must keep the background)\n", pixel);
+    CHECK((pixel & 0x00ffffff) == 0x0000ff);
+    g_cfg.dashReflect = 0.05f;
+    pixel = drawPixel(false);
+    std::printf("dashboard subtle reflection: 0x%08lx (must be faint, not a mirror)\n", pixel);
+    CHECK(((pixel >> 16) & 0xff) > 0 && ((pixel >> 16) & 0xff) < 32);
+    CHECK((pixel & 0xff) > 220);
+    for (int i = 0; i < DASH_EL_COUNT; ++i) {
+        g_cfg.dashEl[i][2] = 1;
+        s_el[i].ok = true;
+    }
+    for (bool depthTest : {false, true}) {
+        g_cfg.dashReflect = 0;
+        pixel = drawPixel(depthTest);
+        std::printf("dashboard HUD pixel (depth=%d): 0x%08lx (must be green)\n", depthTest, pixel);
+        CHECK((pixel & 0x00ffffff) == (green & 0x00ffffff));
+        g_cfg.dashReflect = 1;
+        pixel = drawPixel(depthTest);
+        std::printf("dashboard reflection pixel (depth=%d): 0x%08lx (HUD must remain green, not rear-view red)\n",
+                    depthTest, pixel);
+        CHECK((pixel & 0x00ffffff) == (green & 0x00ffffff));
+    }
+
+    Good(dev->SetRenderTarget(0, previous));
+    Good(dev->SetDepthStencilSurface(previousDepth));
+    previous->Release();
+    if (previousDepth) previousDepth->Release();
+    target->Release();
+    depth->Release();
+    readback->Release();
+    s_mirrorRawSurf->Release();
+    s_mirrorRawSurf = nullptr;
+    s_mirrorRaw->Release();
+    s_mirrorRaw = nullptr;
+    s_mirrorRawValid = false;
+    ReleaseDash();
+    s_dashEye.on = false;
+    s_dashThisFrame = false;
+    s_uiMenuOpen = savedMenu;
+    g_cfg = savedConfig;
+    ResetTextureCaches();
 }
 
 static int TestGpuHudAndReset() {
@@ -583,6 +850,8 @@ static int TestGpuHudAndReset() {
     CHECK(s_depthTex.empty() && !s_boundTex[0] && !s_hideTex[0] && !s_curIndices && !s_texHidden);
     CHECK(s_glassJobs.empty() && s_glassJobsByIb.empty() && s_pendingMirrors.empty());
     delete fence;
+    TestGpuDashboardComponentRelocation(dev);
+    TestGpuDashboardReflectionOrder(dev);
     ReleaseEyeTargets(); // release Reset's warm-up resources before device teardown
     s_dev = nullptr;
     dev->Release();
@@ -594,6 +863,7 @@ static int TestGpuHudAndReset() {
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    CHECK(Config{}.dashReflect == 0.05f);
     TestFence();
     TestBorrowedCaches();
     TestCrashHandler();

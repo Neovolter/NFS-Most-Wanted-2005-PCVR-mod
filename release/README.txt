@@ -1,17 +1,25 @@
 Most Wanted 2005 Immersion Pack Mod - VR, force feedback, gameplay (H-pattern shifter + clutch and more)
-https://github.com/Neovolter/NFS-Most-Wanted-2005-PCVR-mod
-Merged version, forked from https://github.com/cook1e0/mw2005-immersion-pack (original, by cook1e0)
-with https://github.com/spinesplitter/nfsmw05-mod v0.31 (by spinesplitter). See CHANGELOG.md.
+https://github.com/cook1e0/mw2005-immersion-pack
 
 Needs speed.exe v1.3. The mods are .asi plugins loaded by Ultimate ASI Loader (dinput8.dll),
 the same loader the widescreen fix and most other NFS mods use.
 
-Quick install: extract the whole zip into the folder with speed.exe (all three mods, the
-loader, ThirteenAG's widescreen fix and the VR helper), start the game, press F4 while driving
-to set things up. Updating? Extract it over your install the same way: the settings ship as
+Quick install (ASI Plugins archive): extract the whole zip into the folder with speed.exe (all
+three mods, the loader, ThirteenAG's widescreen fix and the VR helper), start the game, press F4
+while driving to set things up. The Standalone DLLs archive also extracts next to speed.exe and
+bundles the loader, but does not include the widescreen fix; install that separately if needed.
+Updating? Extract the ASI Plugins archive over your install the same way: the settings ship as
 .ini.default files (the mods' and the widescreen fix's), and an .ini is made from one only when
 there is none, so your settings stay, the widescreen fix's too. (On a fresh install the widescreen
 fix may run on its own defaults the very first start: its .ini is there from the second.)
+
+The v0.31 merged follow-up fixes per-side mirror crops and flipping, cockpit extras in flat-screen
+driver view, and the debug repair control lock. `[VR] MirrorShaders=1` (default) keeps the road and
+world visible in VR rear/side mirrors on tracks where the game's reduced reflection shader omits
+them; set it to 0 to use the game's original reduced path. The full-shader branch follows the
+`RestoreShaders` approach from HD Reflections (credit: osdever). `Bridge=auto` also tries the
+64-bit VR helper if a matching 32-bit OpenXR runtime fails to initialize, avoiding a silent
+flat-screen fallback.
 
 Or pick and choose:
 
@@ -44,6 +52,13 @@ nothing. The latest crash replaces the previous dump/report; copy logs before re
 Dumps contain portions of game memory. [VR] CrashDumps=0 disables capture.
 If the folder cannot be written, the helper tries %TEMP%\nfsmw_crash_<pid>.dmp and .txt;
 nfsmw_crashdump.log records the path. Forced exits and hangs are not captured.
+
+Upgrading from v0.30.0: replace scripts\nfsmw_vr.asi, nfsmw_gameplay.asi, nfsmw_ffb.asi and
+nfsmw_vr_host.exe (or extract the zip over your install; your ini files stay). VR mirrors now keep
+the game's full reflection shaders by default (`[VR] MirrorShaders=1`), so the road and world show
+up in the mirror image instead of sky/near props. Set `MirrorShaders=0` to keep the game's original
+reduced mirror path. Credit: follows the `RestoreShaders` approach in HD Reflections by osdever
+(GPL-3.0); the one-byte patch is applied independently with attribution.
 
 Upgrading from v0.29.0: replace scripts\nfsmw_vr.asi, nfsmw_gameplay.asi and nfsmw_vr_host.exe
 (or extract the zip over your install; your ini files stay). The in-car dashboard now draws the
@@ -162,7 +177,8 @@ The widescreen fix (ThirteenAG; MIT licence in LICENSE-widescreen-fix.txt): the 
 is the fix's own with SkipIntro = 0, since the intro videos crashed the game in the boot screens
 on our v1.3 exe. If the game crashes right at start with your own ini, set SkipIntro = 0 there.
 SimRate = -1 runs the game's physics at the monitor's refresh rate; after a second in the
-headset, the VR mod sets it to suit the headset (72 Hz -> 144) from the next start. The fix keeps the game's settings
+headset, the VR mod sets it to the largest whole multiple no higher than 120 Hz (60 -> 120; 72 -> 72;
+90 -> 90; rates above 120 stay native) from the next start. The fix keeps the game's settings
 in its own registry key starting from defaults (640x480, low detail): set them again in the
 game's options. The fix ships with FixHUD = 0 for VR: the headset shows the HUD and menus on a 4:3
 panel, the game's own layout, and FixHUD = 1 squeezes that panel for the nearly square eye picture

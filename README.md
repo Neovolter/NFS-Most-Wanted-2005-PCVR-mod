@@ -1,15 +1,8 @@
-# NFS Most Wanted 2005 PCVR Mod (merged Immersion Pack)
+# Most Wanted 2005 Immersion Pack Mod
 
 Mods for *Need for Speed: Most Wanted* (2005, PC, `speed.exe` v1.3) aimed at sim-style driving:
 VR, force feedback, and gameplay changes (a real H-pattern gearbox with a clutch, engine wear,
 damage and more). Install any of them, or all three.
-
-This is a fork of [cook1e0/mw2005-immersion-pack](https://github.com/cook1e0/mw2005-immersion-pack)
-(the original mod, by cook1e0). It combines cook1e0's **v0.30.0** with
-[spinesplitter/nfsmw05-mod](https://github.com/spinesplitter/nfsmw05-mod) **v0.31** (more traffic,
-full Career grids, animated cockpit levers and more), plus fixes of its own. See
-[CHANGELOG.md](CHANGELOG.md) for what is new in each version and how it differs from the two
-it is built on.
 
 | Mod | Folder | Plugin (or proxy DLL) | What it does |
 |---|---|---|---|
@@ -19,11 +12,7 @@ it is built on.
 
 ## Install
 
-1. Download a zip from the [latest release](https://github.com/Neovolter/NFS-Most-Wanted-2005-PCVR-mod/releases/latest):
-   the `asi-plugins` zip (recommended, uses the ASI loader below, and has the widescreen fix that
-   VR needs) or the `standalone-dlls` zip (no loader: the mods as `d3d9.dll`, `dinput8.dll` and
-   `dsound.dll`; without the widescreen fix, so for VR use the `asi-plugins` zip).
-   `HOW-TO-INSTALL.txt` in the zip has the short version of these steps.
+1. Download the `mw2005-immersion-pack-v*.zip` package from the [latest release](https://github.com/cook1e0/mw2005-immersion-pack/releases/latest).
 2. Copy `dinput8.dll` ([Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader))
    next to `speed.exe`. Skip this if you already have it, e.g. from the
    [widescreen fix](https://github.com/ThirteenAG/WidescreenFixesPack/releases/tag/nfsmw).
@@ -65,10 +54,11 @@ The VR mod also saves `nfsmw_crash.dmp` and `nfsmw_crash.txt` after an unhandled
 [crash diagnostics](vr/README.md#crash-diagnostics). Existing ini files enable this by default.
 
 **The [widescreen fix](https://github.com/ThirteenAG/WidescreenFixesPack/releases/tag/nfsmw)**
-(ThirteenAG, MIT) ships in the zip (the `asi-plugins` one), because the VR mod sets the game's physics rate through its
+(ThirteenAG, MIT) ships in the zip, because the VR mod sets the game's physics rate through its
 `SimRate` setting. With `SimRate = -1` the physics runs at the monitor's refresh rate. After a
-second in the headset, the VR mod changes it to a multiple of the headset's rate (72 Hz -> 144),
-and the new rate applies from the next start. About the fix itself:
+second in the headset, the VR mod changes it to the largest whole multiple of the headset's rate
+no higher than 120 Hz (60 Hz -> 120; 72 Hz -> 72; 90 Hz -> 90), and the new rate applies from the
+next start. Rates above 120 Hz stay native. About the fix itself:
 
 - The ini in the zip is the fix's own with `SkipIntro = 0`: the intro videos crashed the game in
   the boot screens on our v1.3 exe. Set the same in your own ini if the game crashes right at start.
@@ -83,45 +73,25 @@ and the new rate applies from the next start. About the fix itself:
 
 ## Building
 
-- `vr/`: Visual Studio 2017 Build Tools (x86) and Windows SDK 10.0.17763, run `build.cmd`.
+- `vr/`: Visual Studio C++ Build Tools (x86 and x64) and a Windows SDK, run `build.cmd`; the
+  script detects an installed toolchain.
 - `ffb/`, `gameplay/`: MSYS2 with the mingw32 toolchain, run `./build.sh` (`./build.sh install`
   copies into `C:\Games\NFSMW`, or `$NFSMW_DIR`: as `scripts\nfsmw_*.asi` if that is installed,
   otherwise as the proxy DLL).
-- Linux: `./build_linux.sh` cross-compiles all three mods with MinGW-w64
-  (`i686-w64-mingw32-g++-posix` and `x86_64-w64-mingw32-g++-posix`).
-  `./package_linux.sh path/to/NFSMostWanted.WidescreenFix [v0.32]` builds them and writes
-  `dist/nfsmw-merged-<version>-asi-plugins.zip` (with the widescreen fix) and
-  `...-standalone-dlls.zip`; the version defaults to the latest git tag.
-- Release zip: build all three, then
-  `./package.sh path/to/Ultimate-ASI-Loader/dinput8.dll v0.32.0 path/to/NFSMostWanted.WidescreenFix`
-  (the x86 loader, the version being released and the extracted widescreen fix) writes
-  `dist/mw2005-immersion-pack-v0.32.0.zip`.
+- Release zip: build all three, then `./package.sh path/to/Ultimate-ASI-Loader/dinput8.dll v0.26.0`
+  (the x86 loader and the version being released) writes `dist/mw2005-immersion-pack-v0.26.0.zip`.
   With `NFSMW_SETTINGS=<game>/scripts` the zip carries that game's `.ini` files (F4 menu
   settings, bindings, seats) instead of the defaults.
 
 ## Credits
 
-- **[cook1e0](https://github.com/cook1e0)**: author of the original mod,
-  [mw2005-immersion-pack](https://github.com/cook1e0/mw2005-immersion-pack) (VR, force feedback
-  and gameplay mods, up to v0.30.0), which this repository is forked from.
-- **[spinesplitter](https://github.com/spinesplitter)**:
-  [nfsmw05-mod](https://github.com/spinesplitter/nfsmw05-mod) v0.31: offline traffic and Career
-  grid changes, opponent speed, tollbooth bonus, the Extra Options page, kerb detection, animated
-  cockpit levers, the experimental animated driver, low-speed tyres; also the cockpit placements,
-  physics presets and mirror fixes already in cook1e0's releases.
-- **[Neovolter](https://github.com/Neovolter)**: this merged version (v0.32): combining the two,
-  the fixes listed in [CHANGELOG.md](CHANGELOG.md), the Linux build.
 - [dbalatoni13/nfsmw](https://github.com/dbalatoni13/nfsmw): the decompilation and its v1.3
   symbol map (`EngineRacer` by Brawltendo).
 - [Sh2dow/NFS.CameraMod](https://github.com/Sh2dow/NFS.CameraMod): camera addresses for v1.3.
-- [ThirteenAG](https://github.com/ThirteenAG): Ultimate ASI Loader and the widescreen fix.
-- [ExOpts Team](https://github.com/ExOptsTeam/NFSMWExOpts): NFSMW Extra Options, bundled unmodified.
 
 ## License
 
 MIT, see [LICENSE](LICENSE). OpenXR headers in `vr/third_party` are Apache-2.0;
 [Dear ImGui](https://github.com/ocornut/imgui) in `gameplay/third_party/imgui` is MIT.
 The release zip includes [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader)
-by ThirteenAG (MIT, `release/LICENSE-asi-loader.txt`). The bundled NFSMW Extra Options plugin
-(`extras/ExtraOptions` in the zip) is GPLv3, with its license and source beside it; see
-[release/EXTRA-OPTIONS.md](release/EXTRA-OPTIONS.md).
+by ThirteenAG (MIT, `release/LICENSE-asi-loader.txt`).

@@ -67,8 +67,9 @@ its own and close the game's VR session (the game then continues on the monitor)
 ### Choosing a runtime for this game only
 
 `Bridge=auto` in `nfsmw_vr.ini` uses the helper when the active runtime has no 32-bit version from
-the same install, and runs inside the game otherwise. `Bridge=1` always uses the helper, `Bridge=0`
-never does.
+the same install, or when that 32-bit runtime fails to initialize; it runs inside the game
+otherwise. Setting `XR_RUNTIME_JSON` explicitly keeps initialization in-process. `Bridge=1` always
+uses the helper, `Bridge=0` never does.
 
 To use a runtime other than the active one, start the game with the `XR_RUNTIME_JSON` environment
 variable set to the runtime's manifest, for example from a `.bat` file next to `speed.exe`:
@@ -109,8 +110,9 @@ Spacewarp) while a frame generation tool is on. `ApiLayers=0` loads no layers.
 In the bumper and hood cameras you sit in the driver's seat, with the car's own dashboard, wheel and the driver's hands in front of you; the driver's head is left out. Seat adjustments are saved per car. This also works on a flat screen without a headset (the in-car dashboard's display is there, empty: the HUD stays on the screen).
 
 With the gameplay mod, **F4 > VR** has **Recenter view** (same as F8), **HUD size**, **HUD distance**,
-**HUD height** and **Near clip plane**, and **F4 > Controls > Recenter VR view** binds the recenter to
-any key or wheel button. Panel changes take effect immediately, including through the SteamVR helper,
+**HUD height**, **Mirror brightness**, **Mirror contrast**, **Road and world in the mirrors (full
+shaders)** (`MirrorShaders`) and **Near clip plane**, and **F4 > Controls > Recenter VR view** binds
+the recenter to any key or wheel button. Panel changes take effect immediately, including through the SteamVR helper,
 and are saved to `nfsmw_vr.ini` when the menu closes.
 
 The seat follows the car's current body transform, with a fixed position inside the car. Horizon
@@ -123,6 +125,10 @@ Everything is in `nfsmw_vr.ini`. The useful ones:
 
 - **`Resolution` / `ResolutionScale`:** each eye renders at the headset's recommended size by default. Lower `ResolutionScale` for more fps.
 - **`LevelRoll` / `LevelPitch`:** how much of the car's body roll and pitch to remove from your view. By default roll is removed and pitch is kept.
+- **`MirrorShaders=1`:** keeps the game's full reflection shader path while VR mirrors are active, so the road and world remain visible on tracks where the original reduced path omits them. Set it to 0 to restore the game's reduced path. The switch is also F4 > VR > "Road and world in the mirrors (full shaders)", live; the VR mod hands that row over only when it can patch this copy of the game (`nfsmw_vr.log` says so when it cannot, and the row then greys out), and a page reset in F4 leaves the setting to you. The patch follows HD Reflections' `RestoreShaders` approach (credit: osdever).
+- **`MirrorFlip`:** controls mirror image reversal, including the separate left/right glass used by most cars.
+- **`DashReflect`:** defaults to 5% for a subtle glass reflection. It blends in the rear-camera image; 100% makes the dashboard display look like a second mirror.
+- **Flat-screen cockpit:** the dashboard and driver-view extras also render without a headset while the player camera is active.
 - **`HudDistance` / `HudWidth`:** placement of the floating HUD panel.
 - **`SteeringWheel`:** the car's steering wheel turns with your wheel, by the same angle (needs the gameplay mod with a bound steering axis and `[Controls] WheelRotation` set to your wheel's rotation). The wheel is found in each car's interior model; the log says `steering wheel at ...` or why not.
 - **`NearZ`:** near clip plane in metres (default 0.05; the game's own is 0.5). Lower it if the dashboard or wheel close to your eyes is cut off; raise it if distant surfaces flicker. 0 = the game's own.
@@ -164,7 +170,7 @@ Each frame, the game's scene renderer (`___eDisplayFrame`) runs once per eye. Be
 
 ## Building
 
-Requires Visual Studio 2017 Build Tools (x86 and x64) and Windows SDK 10.0.17763. Run `build.cmd`; the output is `bin\d3d9.dll` (released as `nfsmw_vr.asi`), `bin\nfsmw_vr_host.exe`, and the x86 `bin\nfsmw_crashdump.exe`. Keep the generated PDB files with the matching build for dump analysis.
+Requires Visual Studio C++ Build Tools with x86 and x64 compilers and a Windows SDK. Run `build.cmd`; it discovers an installed toolchain and builds `bin\d3d9.dll` (released as `nfsmw_vr.asi`), `bin\nfsmw_vr_host.exe`, and the x86 `bin\nfsmw_crashdump.exe`. Keep the generated PDB files with the matching build for dump analysis.
 
 Run `tests\run.cmd` for cockpit, required-hook validation and OpenXR frame regressions.
 The suite also checks spectator coverage, correction feedback, roll release, and filter response with deterministic random poses and scripted motion. `tests\spectator_render_run.cmd` runs the production spectator shader on a D3D9 device, checks rendered pixels, HUD/menu framing, and device-state restoration, and saves captures under `dist\validation`.

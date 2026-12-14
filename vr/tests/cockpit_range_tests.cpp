@@ -7,15 +7,16 @@ Config g_cfg;
 volatile uint8_t gameAddressPadding[0x600000];
 void Log(const char*, ...) {}
 void ConfigFile(const char*, char* out, bool) { strcpy(out, "missing-cockpit-range-test.ini"); }
-void D3D_AddMirror(void*, const float*, int, const float*, int) {}
+void D3D_AddMirror(void*, const float*, int, const float*, int, float) {}
 void D3D_RegisterMirrorGlass(void*, int, int, const float*, const uint16_t*, int) {}
-void D3D_SetGlassCorners(void*, int, const float*) {}
+void D3D_SetGlassCorners(void*, int, const float*, float, bool) {}
 void D3D_AddMirrorGlassPart(void*, int, const float*, const uint16_t*, int) {}
 void D3D_RegisterWheelDraw(void*, int) {}
 void D3D_AddDash(void*, const float*, const float*, const float*, const float*) {}
 void D3D_AddColorTris(void*, const float*, int, uint32_t) {}
 void D3D_AddCustomDriver(void*, const float*, const CustomDriver::Controls&) {}
 void D3D_DrawOverlay(const float*, int, uint32_t) {}
+bool Game_CinematicCameraThisFrame() { return false; }
 
 static int failures;
 #define CHECK(condition, message) do { if (!(condition)) { \

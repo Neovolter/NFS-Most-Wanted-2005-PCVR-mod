@@ -1,5 +1,5 @@
-NFS Most Wanted (2005) Merged Immersion Pack v0.32
-==================================================
+NFS Most Wanted (2005) Merged Immersion Pack (v0.31 Merged)
+============================================================
 
 What is inside this pack?
 -------------------------
@@ -11,7 +11,9 @@ This release combines all unique features and fixes from:
   low-speed contact tyre stability, per-car weight profiles & mirror/cockpit fixes)
 - Your uploaded build (safe collision object pointer checks + cleaned camera code)
 - Additional fixes & speedups:
-  * Combined side-mirror fix (always shows the right side, and MirrorFlip works properly)
+  * Separate side mirrors show the correct left/right slice; MirrorFlip works; shared glass keeps
+    the full rear view. MirrorShaders=1 preserves road/world detail in VR mirrors.
+  * Cockpit extras render in the driver's view without a headset; debug repair restores controls.
   * Custom driver now renders cleanly even when the in-car dashboard is turned off
   * Faster custom driver animation & handbrake setup (cached between left & right eyes)
   * Statically linked Windows binaries (no extra runtime DLLs needed)
@@ -19,27 +21,23 @@ This release combines all unique features and fixes from:
 
 Which folder should you use?
 ----------------------------
-Option A: "asi-plugins" (RECOMMENDED, and the one to use for VR)
-1. Make sure Ultimate ASI Loader (dinput8.dll) is installed in your game folder
-   (next to speed.exe). The widescreen fix's own download includes it.
+Option A: "asi-plugins" (RECOMMENDED if you use Ultimate ASI Loader + Widescreen Fix)
+1. Make sure Ultimate ASI Loader (dinput8.dll) and NFSMostWanted.WidescreenFix
+   are installed in your game folder (next to speed.exe).
 2. Copy everything inside "asi-plugins\" into your game folder (next to speed.exe):
    - nfsmw_vr_host.exe, nfsmw_crashdump.exe, ffbtool.exe go next to speed.exe
    - scripts\nfsmw_vr.asi, scripts\nfsmw_ffb.asi, scripts\nfsmw_gameplay.asi
      and the .ini.default files go inside the "scripts\" folder.
-   - scripts\NFSMostWanted.WidescreenFix.asi and .tpk: ThirteenAG's widescreen
-     fix, which the VR mod needs (it sets the game's physics rate for the
-     headset through the fix's ini). Already have the fix? Keep your own
-     NFSMostWanted.WidescreenFix.ini.
    (Your existing .ini settings files will NOT be overwritten.)
 
-Option B: "standalone-dlls" (No ASI Loader required)
+Option B: "standalone-dlls" (VR/gameplay proxies + bundled ASI loader)
 1. Copy everything inside "standalone-dlls\" directly into your game folder
-   next to speed.exe (d3d9.dll, dinput8.dll, dsound.dll, .exe helpers, and .ini files).
+   next to speed.exe (d3d9.dll, dinput8.dll, dsound.dll, .exe helpers, .ini files,
+   and scripts\nfsmw_ffb.asi). Its dinput8.dll is Ultimate ASI Loader, which loads both
+   force feedback and the optional Extra Options plugin from scripts\.
+   The Widescreen Fix is not bundled in this archive; install it separately if you need it.
    Note: If you already have Ultimate ASI Loader's dinput8.dll next to speed.exe,
    use Option A instead so you don't overwrite the loader.
-   Note: this pack has no widescreen fix (it needs the ASI loader). Without it the
-   VR mod can't set the game's physics rate or shadow size for the headset:
-   for VR, use Option A.
 
 
 First-time setup in game

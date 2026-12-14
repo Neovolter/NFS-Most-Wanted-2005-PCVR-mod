@@ -584,6 +584,10 @@ void FillFakeEyes(double motionSeconds = 0) {
     }
 }
 
+bool ShouldTryBridge(bool bridge, bool runtimeOverride) {
+    return bridge || (g_cfg.bridge < 0 && !runtimeOverride);
+}
+
 #ifndef NFSMW_XR_HOST
 // ---------------------------------------------------------------------------
 // Bridge client: the 64-bit nfsmw_vr_host.exe runs the OpenXR session for runtimes that have
@@ -822,8 +826,13 @@ bool Xr_Init(LUID d3d9Luid) {
 #else
     bool bridge = WantBridge();
     if (!bridge && InitRuntime(d3d9Luid)) return true;
-    if (bridge || s.loadFailed) {
-        Log(bridge ? "XR: using the 64-bit bridge" : "XR: no usable 32-bit runtime, trying the 64-bit bridge");
+    char runtimeOverride[MAX_PATH * 2] = {};
+    bool hasRuntimeOverride = GetEnvironmentVariableA("XR_RUNTIME_JSON", runtimeOverride, sizeof(runtimeOverride)) > 0;
+    if (ShouldTryBridge(bridge, hasRuntimeOverride)) {
+        Log(bridge ? "XR: using the 64-bit bridge" :
+            s.loadFailed ? "XR: no usable 32-bit runtime, trying the 64-bit bridge" :
+                           "XR: 32-bit OpenXR initialization failed, trying the 64-bit bridge");
+        if (s.session || s.instance) Xr_Shutdown();
         if (BridgeStart(d3d9Luid)) {
             s.remote = true;
             return true;

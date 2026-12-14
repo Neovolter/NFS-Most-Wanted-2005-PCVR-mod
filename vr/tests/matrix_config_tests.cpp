@@ -29,9 +29,9 @@ int Cockpit_PlayerCarMatrices() { return 0; }
 void Cockpit_SetGaze(const float*, const float*) {}
 void Cockpit_EndEye() {}
 void D3D_BeginMirrorEye(const float*, const float*) {}
-void D3D_AddMirror(void*, const float*, int, const float*, int) {}
+void D3D_AddMirror(void*, const float*, int, const float*, int, float) {}
 void D3D_RegisterMirrorGlass(void*, int, int, const float*, const uint16_t*, int) {}
-void D3D_SetGlassCorners(void*, int, const float*) {}
+void D3D_SetGlassCorners(void*, int, const float*, float, bool) {}
 void D3D_AddMirrorGlassPart(void*, int, const float*, const uint16_t*, int) {}
 void D3D_EndMirrorEye(void*) {}
 void D3D_BeginWheelEye(bool, const float*, const float*, const float*) {}
@@ -250,6 +250,26 @@ static void TestNearArg() {
     g_cfg = Config();
 }
 
+static void TestSimRateTarget() {
+    CHECK(SimRateTargetForHeadset(30.0f) == 120);
+    CHECK(SimRateTargetForHeadset(40.0f) == 120);
+    CHECK(SimRateTargetForHeadset(50.0f) == 100);
+    CHECK(SimRateTargetForHeadset(59.94f) == 120);
+    CHECK(SimRateTargetForHeadset(60.0f) == 120);
+    CHECK(SimRateTargetForHeadset(72.0f) == 72);
+    CHECK(SimRateTargetForHeadset(80.0f) == 80);
+    CHECK(SimRateTargetForHeadset(90.0f) == 90);
+    CHECK(SimRateTargetForHeadset(100.0f) == 100);
+    CHECK(SimRateTargetForHeadset(120.0f) == 120);
+    CHECK(SimRateTargetForHeadset(144.0f) == 144);
+    CHECK(SimRateTargetForHeadset(240.0f) == 240);
+    CHECK(SimRateTargetForHeadset(0.0f) == 0);
+    CHECK(SimRateTargetForHeadset(29.0f) == 0);
+    CHECK(SimRateTargetForHeadset(501.0f) == 0);
+    CHECK(SimRateTargetForHeadset(NAN) == 0);
+    CHECK(SimRateTargetForHeadset(INFINITY) == 0);
+}
+
 static void TestMirrorMaterialOriginals() {
     uint8_t first[kMatData + sizeof(float) * 30] = {};
     uint8_t second[kMatData + sizeof(float) * 30] = {};
@@ -284,6 +304,7 @@ int main() {
     TestCameraMatrixRange();
     TestFovBoundary();
     TestNearArg();
+    TestSimRateTarget();
     TestMirrorMaterialOriginals();
     DeleteFileA(s_ini);
     if (s_failures) {

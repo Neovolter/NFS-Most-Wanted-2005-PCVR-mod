@@ -19,6 +19,7 @@
 // rebuilt before the eyes render the same way CarRenderConn::OnRender builds it, so the eyes
 // stay fixed to the car model in the same frame.
 #include "cockpit.h"
+#include "game.h"
 #include "cockpit_controls.h"
 #include "mirror_glass.h"
 #include "d3d9hook.h"
@@ -1493,6 +1494,8 @@ void RegisterGlassEntry(uint8_t* solid, SolidInfo& info, int side) {
     memcpy(name, info.name, 64);
     if (info.mirrorKind == 2 && s_hasMirrorSolids.count(CarOf(name))) return;
     const MirrorGlass& g = info.glass[side];
+    float u0, u1;
+    SideMirrorRange(side, &u0, &u1);
     SolidMesh m;
     if (!ReadMesh(solid, m)) return;
     void* ib = m.ib;
@@ -1506,9 +1509,9 @@ void RegisterGlassEntry(uint8_t* solid, SolidInfo& info, int side) {
         // (its triangles are not quite in one plane), and the glass's own entries reach beyond it.
         for (int t = 0; t < tris; t++) on += OnGlass(m, g, m.indices + first + t * 3, 0.025f);
         if (on * 10 < tris * 8) continue;
-        // The glass's own coordinates, 0..1 across and down: what part of the rear view it shows
-        // is worked out each eye (NoteMirrors), as a mirror would show it. Spanned over this entry's
-        // own extent, so a glass found smaller than its entry still gets the whole picture.
+        // The glass's own coordinates, 0..1 across and down, with the configured rear-view slice
+        // baked into the basis. NoteMirrors keeps full-range shader corners so the crop is applied
+        // once. Spanned over this entry's extent, so a smaller glass still gets the whole picture.
         float cu = mirror::Dot(g.centre, g.u), cv = mirror::Dot(g.centre, g.v);
         float minU = cu - g.halfU, maxU = cu + g.halfU, minV = cv - g.halfV, maxV = cv + g.halfV;
         for (int t = 0; t < tris * 3; t++) {
@@ -1520,7 +1523,7 @@ void RegisterGlassEntry(uint8_t* solid, SolidInfo& info, int side) {
         float du = 0.5f * (minU + maxU) - cu, dv = 0.5f * (minV + maxV) - cv;
         V3 c = {g.centre.x + g.u.x * du + g.v.x * dv, g.centre.y + g.u.y * du + g.v.y * dv, g.centre.z + g.u.z * du + g.v.z * dv};
         const float basis[14] = {c.x, c.y, c.z, g.u.x, g.u.y, g.u.z, g.v.x, g.v.y, g.v.z,
-                                 0.5f * (maxU - minU), 0.5f * (maxV - minV), 0.0f, 1.0f, 0};
+                                 0.5f * (maxU - minU), 0.5f * (maxV - minV), u0, u1, 0};
         info.glassIb[side] = ib;
         info.glassFirsts[side].push_back(first);
         std::vector<uint16_t> used(m.indices + first, m.indices + first + tris * 3);
@@ -1637,8 +1640,10 @@ void SplitSharedGlass(uint8_t* solid, SolidInfo& info, const bool need[2], int c
             int shared = 0;
             for (uint16_t v : used) shared += std::binary_search(rest.begin(), rest.end(), v);
             const MirrorGlass& g = info.glass[side];
+            float u0, u1;
+            SideMirrorRange(side, &u0, &u1);
             const float basis[14] = {g.centre.x, g.centre.y, g.centre.z, g.u.x, g.u.y, g.u.z, g.v.x, g.v.y, g.v.z,
-                                     g.halfU, g.halfV, 0.0f, 1.0f, 0};
+                                     g.halfU, g.halfV, u0, u1, 0};
             D3D_RegisterMirrorGlass(ib, first + offset * 3, (int)tri.size() / 3, basis, used.data(), (int)used.size());
             info.glassIb[side] = ib;
             info.glassFirsts[side].push_back(first + offset * 3);
@@ -1832,11 +1837,26 @@ void GlassVertices(const MirrorGlass& g, const M4& m, std::vector<float>& out, f
     }
 }
 
-// The side's crop is already baked into the shared part's vertex basis. Keep the shader corners
-// full-range so SideMirrorWidth is applied once and each side can own a different slice.
+// Separate mirror solids need the side slice in the shader corners. Shared or split glass already
+// has its side crop baked into the registered vertex basis, so keeping full-range corners avoids
+// applying SideMirrorWidth twice.
 void SideMirrorView(const SolidInfo& info, int side) {
-    const float uv[8] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
-    for (int first : info.glassFirsts[side]) D3D_SetGlassCorners(info.glassIb[side], first, uv);
+    float u0, u1;
+    float uv[8] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
+    if (info.mirrorKind == 1) {
+        SideMirrorRange(side, &u0, &u1);
+        uv[0] = u0;
+        uv[1] = 0.0f;
+        uv[2] = u1;
+        uv[3] = 0.0f;
+        uv[4] = u0;
+        uv[5] = 1.0f;
+        uv[6] = u1;
+        uv[7] = 1.0f;
+    }
+    float glassAspect = info.glass[side].halfV > 0 ? info.glass[side].halfU / info.glass[side].halfV : 1.0f;
+    for (int first : info.glassFirsts[side])
+        D3D_SetGlassCorners(info.glassIb[side], first, uv, glassAspect, info.mirrorKind == 2);
 }
 
 void NoteMirrors(uint8_t* solid, SolidInfo& info, const float* m) {
@@ -1865,8 +1885,9 @@ void NoteMirrors(uint8_t* solid, SolidInfo& info, const float* m) {
             for (size_t i = 3; i < verts.size(); i += 5) verts[i] = 1.0f - verts[i];
         uint8_t* plat = At<uint8_t*>(solid, kSolidPlat);
         void* ib = plat ? At<void*>(plat, kPlatIndexBuffer) : nullptr;
+        float glassAspect = glass.halfV > 0 ? glass.halfU / glass.halfV : 1.0f;
         D3D_AddMirror(ib, verts.data(), (int)(verts.size() / 5), inner < 0.999f ? frame.data() : nullptr,
-                      inner < 0.999f ? (int)(frame.size() / 5) : 0);
+                      inner < 0.999f ? (int)(frame.size() / 5) : 0, glassAspect);
     }
 }
 
@@ -2959,7 +2980,7 @@ bool Cockpit_ApplySeat(M4& view) {
     s_seatedConn = nullptr;
     s_base = MInvRigid(view);
     s_haveBase = true;
-    if (!g_cfg.seat || !s_head.valid || Now() - s_head.time > 0.5) return false;
+    if (!g_cfg.seat || Game_CinematicCameraThisFrame() || !s_head.valid || Now() - s_head.time > 0.5) return false;
     float d = sqrtf(s_head.cam[0] * s_head.cam[0] + s_head.cam[1] * s_head.cam[1] + s_head.cam[2] * s_head.cam[2]);
     if (d > kSeatRange) return false;
     if (s_head.car != s_offsetCar) {

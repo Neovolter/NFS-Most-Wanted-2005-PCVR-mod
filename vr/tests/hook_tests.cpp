@@ -26,9 +26,9 @@ int Cockpit_PlayerCarMatrices() { return 0; }
 void Cockpit_SetGaze(const float*, const float*) {}
 void Cockpit_EndEye() {}
 void D3D_BeginMirrorEye(const float*, const float*) {}
-void D3D_AddMirror(void*, const float*, int, const float*, int) {}
+void D3D_AddMirror(void*, const float*, int, const float*, int, float) {}
 void D3D_RegisterMirrorGlass(void*, int, int, const float*, const uint16_t*, int) {}
-void D3D_SetGlassCorners(void*, int, const float*) {}
+void D3D_SetGlassCorners(void*, int, const float*, float, bool) {}
 void D3D_AddMirrorGlassPart(void*, int, const float*, const uint16_t*, int) {}
 void D3D_EndMirrorEye(void*) {}
 void D3D_BeginWheelEye(bool, const float*, const float*, const float*) {}
@@ -46,6 +46,8 @@ static void Call(uintptr_t site, uintptr_t target) {
 }
 int main() {
     static_assert(sizeof(void*) == 4, "test game layout");
+    Config defaults;
+    assert(defaults.rearViewEvery == 2.0f);
     assert((uintptr_t)gameAddressPadding < kGetResolution &&
            (uintptr_t)gameAddressPadding + sizeof(gameAddressPadding) > kPlayerView);
     assert(!IsSharedViewForBothEyes(0));
@@ -54,6 +56,11 @@ int main() {
     assert(!IsSharedViewForBothEyes(15));
     assert(IsSharedViewForBothEyes(18));
     assert(IsSharedViewForBothEyes(23));
+    g_cfg = defaults;
+    PickViewsThisFrame();
+    bool firstRearSkipped = s_viewSkipped[kRearView];
+    PickViewsThisFrame();
+    assert(firstRearSkipped != s_viewSkipped[kRearView]);
     // Environment map faces in turn: every face refreshed once per 6 / N frames, N a frame; only
     // eye-independent views are ever skipped; the rear view every RearViewEvery'th frame.
     for (int n = 1; n <= 6; n++) {

@@ -85,6 +85,12 @@ constexpr uintptr_t kRvmAllowed = 0x595D40;       // bool sub_595D40(view): rear
 constexpr uint8_t kRvmAllowedGame[3] = {0xA1, 0x84, 0xD8}, kRvmAllowedOn[3] = {0xB0, 0x01, 0xC3};   // mov al, 1; ret
 constexpr uintptr_t kRvmTexture = 0x982B48;       // TextureInfo* "RVM": +0 platform info, its +0x18 the D3D texture
 constexpr uintptr_t kRvmMaskTexture = 0x982B4C;   // TextureInfo* "RVM_MASK"
+// sub_6DA9B0 (the model renderer) downgrades its shader path for every view but the player's at
+// 0x6DABD6 (je 0x6DABFC). On the rear view that path leaves out the road and most world chunks:
+// the mirror keeps the sky and nearby props. Keeping the branch for reflections (0xEB) restores
+// them; HD Reflections ships the same byte as its RestoreShaders option (credit osdever).
+constexpr uintptr_t kReflectionShaderBranch = 0x6DABD6;
+constexpr uint8_t kReflectionShaderGame = 0x74, kReflectionShaderFull = 0xEB;
 // ___eDisplayFrame renders eViews[3] while it is active into this render target (type, ?, colour
 // surface, depth surface), then the HUD draws it; the image is taken from its colour surface.
 constexpr uintptr_t kRvmTarget = 0x93DB0C;
@@ -232,6 +238,8 @@ constexpr int kDirectorTrackCopTimer = 0x2B4;     // seconds of track-cop camera
 // track is set or an NIS asks for it, and the moment camera (CDActionTrackCar). With
 // CinematicCameras off, anything it picks for the player's view is turned back to driving.
 constexpr int kDirectorActionName = 0x1C;         // Attrib::StringKey of the current action: its string
+constexpr uintptr_t kDirectorList = 0x911300;     // CameraAI::Director* vector
+constexpr uintptr_t kDirectorCount = 0x911308;    // number of directors in that vector
 constexpr uintptr_t kDirectorSetAction = 0x4797F0; // thiscall, Attrib::StringKey (16 bytes) by value
 constexpr uintptr_t kStringKeyCtor = 0x453760;    // Attrib::StringKey::StringKey(const char*), thiscall
 constexpr uintptr_t kNisInstance = 0x9885C8;      // UTL::Singleton<INIS>::mInstance: non-null during an NIS
@@ -840,6 +848,8 @@ void __cdecl hkPreDisplay() {
 }
 
 bool s_mirrorPatchOk = false;
+bool s_mirrorShaderPatchOk = false, s_mirrorShaderPatched = false, s_mirrorShaderOwned = false;
+// game.h: the setting export reads it from outside this file.
 
 void WriteCode(uintptr_t at, const uint8_t* bytes, int n) {
     DWORD old;
@@ -849,9 +859,39 @@ void WriteCode(uintptr_t at, const uint8_t* bytes, int n) {
     FlushInstructionCache(GetCurrentProcess(), (void*)at, n);
 }
 
+// The game's cut-down reflection shaders leave the road and most of the world out of the rear
+// view. Kept on while the mod's mirrors are: the byte is the game's again when they are off.
+// Another mod may have set it already (HD Reflections' RestoreShaders); then it is left alone.
+void UpdateMirrorShaderPatch(bool want) {
+    if (want && s_mirrorShaderPatchOk && !s_mirrorShaderPatched) {
+        uint8_t byte = *(const uint8_t*)kReflectionShaderBranch;
+        if (byte == kReflectionShaderFull) {
+            Log("game: full reflection shaders already on, left as they are");
+        } else if (byte == kReflectionShaderGame) {
+            uint8_t full = kReflectionShaderFull;
+            WriteCode(kReflectionShaderBranch, &full, 1);
+            s_mirrorShaderOwned = true;
+            Log("game: full reflection shaders on (road and world in the mirrors)");
+        } else {
+            s_mirrorShaderPatchOk = false;
+            Log("game: unexpected reflection shader code (0x%02X), mirror world left as it is", byte);
+        }
+        s_mirrorShaderPatched = true;
+    } else if (!want && s_mirrorShaderPatched) {
+        if (s_mirrorShaderOwned && *(const uint8_t*)kReflectionShaderBranch == kReflectionShaderFull) {
+            uint8_t game = kReflectionShaderGame;
+            WriteCode(kReflectionShaderBranch, &game, 1);
+            Log("game: full reflection shaders back to the game's");
+        }
+        s_mirrorShaderOwned = false;
+        s_mirrorShaderPatched = false;
+    }
+}
+
 // The mirror camera on and the HUD mirror off while VR runs with Mirrors=1, the game's otherwise.
 void UpdateMirrorPatch() {
     bool want = s_mirrorPatchOk && g_cfg.mirrors && Xr_Available();
+    UpdateMirrorShaderPatch(want && g_cfg.mirrorShaders);
     if (want == s_mirrorPatched) return;
     WriteCode(kMirrorCamOption, want ? kMirrorCamOn : kMirrorCamGame, 3);
     WriteCode(kRvmAllowed, want ? kRvmAllowedOn : kRvmAllowedGame, 3);
@@ -1147,12 +1187,32 @@ void __cdecl hkRenderScene() {
 }
 
 bool CinematicCamerasEnabled() { return g_cfg.cinematicCameras > 0.5f; }
+static bool s_totaledCamera;
+
+bool CinematicCameraActive() {
+    if (!Xr_Available() || !CinematicCamerasEnabled()) return false;
+    if (s_totaledCamera || *(void**)kNisInstance) return true;
+    uint8_t** directors = *(uint8_t***)kDirectorList;
+    const int count = *(int*)kDirectorCount;
+    if (!directors) return false;
+    for (int i = 0; i < count; ++i) {
+        uint8_t* director = directors[i];
+        if (!director || At<int>(director, kDirectorView) != 1) continue;
+        const char* action = At<const char*>(director, kDirectorActionName);
+        if (!action || !action[0] || action == (const char*)kActionDriveName ||
+            strcmp(action, (const char*)kActionDriveName) == 0 ||
+            strncmp(action, "CDActionDebug", 13) == 0) continue;
+        return true;
+    }
+    return false;
+}
 
 void __cdecl hkTotaledCam(void* player) {
     if (Xr_Available() && !CinematicCamerasEnabled()) {
         Log("game: totaled camera skipped (VR)");
         return;
     }
+    s_totaledCamera = Xr_Available() && CinematicCamerasEnabled();
     ((TotaledCamFn)kTotaledCam)(player);
 }
 
@@ -1358,6 +1418,8 @@ void EnlargeFrameMemory() {
 
 } // namespace
 
+bool Game_MirrorShaderPatchOk() { return s_mirrorShaderPatchOk; }
+
 // Logs any frame that ran out of frame memory.
 void Game_CheckFrameMemory() {
     static uint32_t loggedFail;
@@ -1407,6 +1469,10 @@ bool Game_ValidateHooks() {
 bool Game_InstallHooks() {
     s_mirrorPatchOk = !memcmp((void*)kMirrorCamOption, kMirrorCamGame, 3) && !memcmp((void*)kRvmAllowed, kRvmAllowedGame, 3);
     if (!s_mirrorPatchOk) Log("game: unexpected rear view code, side mirrors off");
+    uint8_t shaderByte = *(const uint8_t*)kReflectionShaderBranch;
+    s_mirrorShaderPatchOk = shaderByte == kReflectionShaderGame || shaderByte == kReflectionShaderFull;
+    if (!s_mirrorShaderPatchOk)
+        Log("game: unexpected reflection shader code (0x%02X), mirror world left as it is", shaderByte);
     if (!Game_ValidateHooks()) return false;
     EnlargeFrameMemory();
     PatchRel32(kCallViewSetup, 0xE8, (void*)&hkViewSetup);
@@ -1446,6 +1512,7 @@ bool Game_InstallHooks() {
 }
 
 bool Game_StereoThisFrame() { return s_stereoFrame; }
+bool Game_CinematicCameraThisFrame() { return CinematicCameraActive(); }
 
 void Game_TraceInfo(int* envFaces, int* rearView, int* shadow) {
     int faces = 0;
@@ -1463,6 +1530,7 @@ void Game_RenderedFov(float* tanX, float* tanY) {
 
 void Game_EndOfFrame() {
     s_stereoFrame = false;
+    s_totaledCamera = false;
     Game_CheckFrameMemory();
     Cockpit_EndFrame();
 }

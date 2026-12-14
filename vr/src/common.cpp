@@ -4,9 +4,16 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <math.h>
+#include <algorithm>
 #include <cmath>
 
 Config g_cfg;
+
+int SimRateTargetForHeadset(float hz) {
+    if (!(hz >= 30.0f && hz <= 500.0f)) return 0;
+    int headset = (int)lrintf(hz);
+    return headset * std::max(1, (int)(120.0f / (float)headset));
+}
 
 static char s_gameDir[MAX_PATH];
 static FILE* s_log;
@@ -241,11 +248,12 @@ void LoadConfig() {
     if (!(c.shadowArea >= 0.3f)) c.shadowArea = 0.3f;
     if (c.shadowArea > 1.0f) c.shadowArea = 1.0f;
     c.asyncSubmit = ReadInt(ini, "AsyncSubmit", c.asyncSubmit) != 0;
-    int every = ReadInt(ini, "RearViewEvery", 1);
+    int every = ReadInt(ini, "RearViewEvery", (int)c.rearViewEvery);
     c.rearViewEvery = (float)(every < 1 ? 1 : every > 4 ? 4 : every);
     c.logPasses = ReadInt(ini, "LogPasses", c.logPasses) != 0;
     c.stableReflections = ReadInt(ini, "StableReflections", c.stableReflections) != 0;
     c.mirrors = ReadInt(ini, "Mirrors", c.mirrors) != 0;
+    c.mirrorShaders = ReadInt(ini, "MirrorShaders", (int)c.mirrorShaders) != 0;
     c.gameMirrors = ReadInt(ini, "GameMirrors", c.gameMirrors) != 0;
     GetPrivateProfileStringA("VR", "GameMirrorsSkip", "", c.gameMirrorsSkip, sizeof(c.gameMirrorsSkip), ini);
     c.mirrorFlip = ReadInt(ini, "MirrorFlip", c.mirrorFlip) != 0;

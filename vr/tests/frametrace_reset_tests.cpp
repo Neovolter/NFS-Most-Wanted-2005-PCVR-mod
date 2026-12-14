@@ -7,6 +7,7 @@
 #include <cstring>
 
 Config g_cfg;
+alignas(16) static volatile uint8_t gameAddressPadding[0x990000];
 void Log(const char*, ...) {}
 double D3D_ProfNow() { return 0; }
 const char* GameDir() { return ""; }
@@ -110,6 +111,32 @@ static void TestIssueFailures() {
     std::puts("Stamp/BeforeGpuWait: failed Issue never marks data valid and partial windows are released");
 }
 
+static void TestSimulationAccounting() {
+    Arm();
+    uintptr_t begin = (uintptr_t)gameAddressPadding;
+    uintptr_t end = begin + sizeof(gameAddressPadding);
+    if (begin >= kSimStepCount || end <= kSimTime + sizeof(float)) {
+        std::fprintf(stderr, "trace fixtures out of range: %p..%p, game %p..%p\n",
+                     (void*)begin, (void*)end, (void*)kSimStepCount, (void*)(kSimTime + 4));
+        std::abort();
+    }
+    *(float*)kSimTime = 10.0f + 8.0f / 180.0f;
+    *(uint32_t*)kSimStepCount = 18;
+    s.lastSim = 10.0f;
+    s.lastStep = 10;
+    s.n = 0;
+    double phases[PROF_COUNT] = {};
+    Trace_Frame(phases, PROF_COUNT, 1.0 / 22.5, 0.0);
+    assert(s.n == 1);
+    assert(fabsf(s.rows[0].simStep - 8.0f / 180.0f) < 0.000001f);
+    assert(s.rows[0].physicsSteps == 8);
+    *(uint32_t*)kSimStepCount = 21;
+    s.cur = Row{};
+    Trace_Frame(phases, PROF_COUNT, 1.0 / 22.5, 0.0);
+    assert(s.rows[1].physicsSteps == 3);
+    std::puts("Trace_Frame: physics steps use the game's actual simulation counter");
+}
+
 static void TestSuccessfulWindow() {
     Arm();
     static_cast<FakeQuery*>(s.freq)->value = 1000000;
@@ -133,6 +160,7 @@ int main() {
     TestReset();
     TestGpuWaitFailure();
     TestIssueFailures();
+    TestSimulationAccounting();
     TestSuccessfulWindow();
     ReleaseQueries();
     std::free(s.rows);

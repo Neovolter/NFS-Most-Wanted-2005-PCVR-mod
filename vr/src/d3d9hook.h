@@ -59,8 +59,9 @@ void D3D_AddMirrorGlassPart(void* indexBuffer, int firstIndex, const float basis
 
 // Where the side mirror glass (index buffer, first index, as registered) looks for this eye: the
 // rear view's texture coordinates seen at its four corners (top left, top right, bottom left,
-// bottom right: u, v each), from the eye's view reflected off the glass.
-void D3D_SetGlassCorners(void* indexBuffer, int firstIndex, const float uv[8]);
+// bottom right: u, v each), plus the glass aspect ratio and whether its source crop is per-vertex.
+void D3D_SetGlassCorners(void* indexBuffer, int firstIndex, const float uv[8], float glassAspect,
+                         bool cropInVertices);
 
 // Draws sampling any of these textures are skipped (null: none). Used for the HUD's rear view mirror.
 void D3D_HideTextures(void* a, void* b, void* c);
@@ -71,7 +72,8 @@ void D3D_HideTextures(void* a, void* b, void* c);
 // does. Set as the cars are submitted, before the queue is drawn.
 void D3D_BeginMirrorEye(const float* view, const float* proj);
 // `frame` (optional): drawn plain black first, under the image (the housing's rim).
-void D3D_AddMirror(void* indexBuffer, const float* verts, int vertexCount, const float* frame, int frameCount);
+void D3D_AddMirror(void* indexBuffer, const float* verts, int vertexCount, const float* frame, int frameCount,
+                   float glassAspect);
 // After the eye: mirrors whose model never came through are drawn now (over the scene), and the
 // rear view surface is copied for the next eye's mirrors.
 void D3D_EndMirrorEye(void* rearViewSurface);

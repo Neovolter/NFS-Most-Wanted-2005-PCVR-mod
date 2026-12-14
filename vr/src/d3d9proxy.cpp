@@ -14,6 +14,7 @@
 #include "crash.h"
 #include "frametrace.h"
 #include "hud_probe.h"
+#include "mirror_glass.h"
 
 #include <d3d9.h>
 #include "d3d9device_gen.h"
@@ -535,6 +536,8 @@ struct MirrorGlassJob {
     std::vector<MirrorGlassPart> parts;           // one glass, or both sides' in one entry
     std::vector<std::pair<void*, INT>> mapped;    // vertex buffer, base vertex already given texture coordinates
     float corners[8];                             // the rear view's u, v at the glass's corners, this eye
+    float glassAspect = 1.0f;
+    bool cropInVertices = false;
     bool haveCorners = false;
 };
 static std::vector<MirrorGlassJob> s_glassJobs;
@@ -576,15 +579,35 @@ void D3D_AddMirrorGlassPart(void* indexBuffer, int firstIndex, const float basis
     }
 }
 
-void D3D_SetGlassCorners(void* indexBuffer, int firstIndex, const float uv[8]) {
+void D3D_SetGlassCorners(void* indexBuffer, int firstIndex, const float uv[8], float glassAspect,
+                         bool cropInVertices) {
     auto jobs = s_glassJobsByIb.find(indexBuffer);
     if (jobs == s_glassJobsByIb.end()) return;
     for (size_t i : jobs->second) {
         MirrorGlassJob& j = s_glassJobs[i];
         if (j.first != (UINT)firstIndex) continue;
         memcpy(j.corners, uv, sizeof(j.corners));
+        j.glassAspect = glassAspect;
+        j.cropInVertices = cropInVertices;
         j.haveCorners = true;
         return;
+    }
+}
+
+static void LogMirrorLayoutOnce() {
+    static bool logged;
+    if (logged) return;
+    logged = true;
+    IDirect3DVertexDeclaration9* decl = nullptr;
+    if (SUCCEEDED(s_dev->GetVertexDeclaration(&decl)) && decl) {
+        D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH + 1];
+        UINT count = MAXD3DDECLLENGTH + 1;
+        if (SUCCEEDED(decl->GetDeclaration(elements, &count))) {
+            for (UINT i = 0; i < count && elements[i].Stream != 0xFF; i++)
+                Log("mirror diagnostic: declaration[%u] stream=%u usage=%u index=%u type=%u offset=%u", i,
+                    elements[i].Stream, elements[i].Usage, elements[i].UsageIndex, elements[i].Type, elements[i].Offset);
+        }
+        decl->Release();
     }
 }
 
@@ -597,7 +620,7 @@ static bool MapGlassVertices(MirrorGlassJob& j, INT base, std::vector<SavedGlass
     IDirect3DVertexBuffer9* vb = nullptr;
     UINT offset = 0, stride = 0;
     if (FAILED(s_dev->GetStreamSource(0, &vb, &offset, &stride)) || !vb) return false;
-    int posOfs = -1, uvOfs = -1;
+    int posOfs = -1, uvOfs = -1, uv1Ofs = -1;
     IDirect3DVertexDeclaration9* decl = nullptr;
     if (SUCCEEDED(s_dev->GetVertexDeclaration(&decl)) && decl) {
         D3DVERTEXELEMENT9 el[MAXD3DDECLLENGTH + 1];
@@ -607,6 +630,7 @@ static bool MapGlassVertices(MirrorGlassJob& j, INT base, std::vector<SavedGlass
                 if (el[i].Stream != 0) continue;
                 if (el[i].Usage == D3DDECLUSAGE_POSITION && el[i].UsageIndex == 0 && el[i].Type == D3DDECLTYPE_FLOAT3) posOfs = el[i].Offset;
                 if (el[i].Usage == D3DDECLUSAGE_TEXCOORD && el[i].UsageIndex == 0 && el[i].Type == D3DDECLTYPE_FLOAT2) uvOfs = el[i].Offset;
+                if (el[i].Usage == D3DDECLUSAGE_TEXCOORD && el[i].UsageIndex == 1 && el[i].Type == D3DDECLTYPE_FLOAT2) uv1Ofs = el[i].Offset;
             }
         decl->Release();
     }
@@ -660,11 +684,27 @@ static bool MapGlassVertices(MirrorGlassJob& j, INT base, std::vector<SavedGlass
             SavedGlassUV old = {vertexOffset + (UINT)uvOfs, {uv[0], uv[1]}};
             saved.push_back(old);
             float pu = pos[0] * b[3] + pos[1] * b[4] + pos[2] * b[5], pv = pos[0] * b[6] + pos[1] * b[7] + pos[2] * b[8];
-            float s = b[9] > 0 ? (pu - (cu - b[9])) / (2 * b[9]) : 0.5f, t = b[10] > 0 ? ((cv + b[10]) - pv) / (2 * b[10]) : 0.5f;
+            float s = b[9] > 0 ? (pu - (cu - b[9])) / (2 * b[9]) : 0.5f;
+            float t = b[10] > 0 ? ((cv + b[10]) - pv) / (2 * b[10]) : 0.5f;
             s = s < 0 ? 0 : s > 1 ? 1 : s;
             t = t < 0 ? 0 : t > 1 ? 1 : t;
-            uv[0] = b[11] + (b[12] - b[11]) * s;
-            uv[1] = t;
+            float u0 = b[11], u1 = b[12], v0 = 0.0f, v1 = 1.0f;
+            if (j.cropInVertices && s_mirrorW && s_mirrorH) {
+                float glassAspect = b[10] > 0 ? b[9] / b[10] : j.glassAspect;
+                mirror::UvRect fit = mirror::FitUvRect(u0, v0, u1, v1, (float)s_mirrorW / s_mirrorH,
+                                                       glassAspect);
+                u0 = fit.u0;
+                u1 = fit.u1;
+                v0 = fit.v0;
+                v1 = fit.v1;
+            }
+            uv[0] = u0 + (u1 - u0) * s;
+            uv[1] = v0 + (v1 - v0) * t;
+            if (mappedVerts == 1 && uv1Ofs >= 0 && (UINT)uv1Ofs + 2 * sizeof(float) <= stride) {
+                const float* uv1 = (const float*)(buffer + vertexOffset - lockAt + uv1Ofs);
+                Log("mirror diagnostic: vertex position %.6f %.6f %.6f, uv0 %.6f %.6f -> %.6f %.6f, uv1 %.6f %.6f",
+                    pos[0], pos[1], pos[2], old.uv[0], old.uv[1], uv[0], uv[1], uv1[0], uv1[1]);
+            }
         }
     }
     HRESULT hr = vb->Unlock();
@@ -712,6 +752,7 @@ static bool DrawMirrorGlassNative(IDirect3DDevice9Ex* real, D3DPRIMITIVETYPE typ
             RestoreGlassVertices(saved);
             return false;
         }
+        LogMirrorLayoutOnce();
         int stage = -1;
         IDirect3DBaseTexture9* t0 = nullptr;
         real->GetTexture(0, &t0);
@@ -751,7 +792,17 @@ static bool DrawMirrorGlassNative(IDirect3DDevice9Ex* real, D3DPRIMITIVETYPE typ
         }
         if (map) {
             real->GetPixelShaderConstantF(0, oldC, 2);
-            real->SetPixelShaderConstantF(0, j.corners, 2);
+            float corners[8];
+            memcpy(corners, j.corners, sizeof(corners));
+            if (!j.cropInVertices && s_mirrorW && s_mirrorH) {
+                mirror::UvRect fit = mirror::FitUvRect(corners[0], corners[1], corners[2], corners[5],
+                                                       (float)s_mirrorW / s_mirrorH, j.glassAspect);
+                corners[0] = corners[4] = fit.u0;
+                corners[2] = corners[6] = fit.u1;
+                corners[1] = corners[3] = fit.v0;
+                corners[5] = corners[7] = fit.v1;
+            }
+            real->SetPixelShaderConstantF(0, corners, 2);
             real->GetSamplerState(0, D3DSAMP_ADDRESSU, &oldAddr[0]);
             real->GetSamplerState(0, D3DSAMP_ADDRESSV, &oldAddr[1]);
             real->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
@@ -783,7 +834,7 @@ static bool DrawMirrorGlassNative(IDirect3DDevice9Ex* real, D3DPRIMITIVETYPE typ
 // --- mirrors with the models -------------------------------------------------------------------
 struct PendingMirror {
     void* ib;
-    std::vector<float> verts, frame;
+    std::vector<float> verts, originalVerts, frame;
     bool drawn;
 };
 static std::vector<PendingMirror> s_pendingMirrors;
@@ -804,14 +855,24 @@ void D3D_BeginMirrorEye(const float* view, const float* proj) {
     s_mirrorEye = true;
 }
 
-void D3D_AddMirror(void* indexBuffer, const float* verts, int vertexCount, const float* frame, int frameCount) {
+void D3D_AddMirror(void* indexBuffer, const float* verts, int vertexCount, const float* frame, int frameCount,
+                   float glassAspect) {
     if (!s_mirrorEye || !indexBuffer || vertexCount < 3) return;
     for (PendingMirror& p : s_pendingMirrors)
-        if (p.ib == indexBuffer && p.verts.size() == (size_t)vertexCount * 5 && !memcmp(p.verts.data(), verts, 5 * sizeof(float)))
+        if (p.ib == indexBuffer && p.originalVerts.size() == (size_t)vertexCount * 5 &&
+            !memcmp(p.originalVerts.data(), verts, 5 * sizeof(float)))
             return;
     PendingMirror m;
     m.ib = indexBuffer;
     m.verts.assign(verts, verts + vertexCount * 5);
+    m.originalVerts.assign(verts, verts + vertexCount * 5);
+    if (s_mirrorW && s_mirrorH) {
+        mirror::UvRect fit = mirror::FitUvRect(0, 0, 1, 1, (float)s_mirrorW / s_mirrorH, glassAspect);
+        for (size_t i = 0; i + 4 < m.verts.size(); i += 5) {
+            m.verts[i + 3] = fit.u0 + (fit.u1 - fit.u0) * m.verts[i + 3];
+            m.verts[i + 4] = fit.v0 + (fit.v1 - fit.v0) * m.verts[i + 4];
+        }
+    }
     if (frame && frameCount >= 3) m.frame.assign(frame, frame + frameCount * 5);
     m.drawn = false;
     s_pendingMirrors.push_back(m);
@@ -1027,10 +1088,19 @@ void D3D_EndWheelEye() {
 // The car is also drawn into shadow maps, the environment map and the rear view: only the player
 // view's draw counts, the one into a target the size of the back buffer, with a depth buffer.
 static bool DrawingPlayerView() {
-    if (!s_frameRT || !s_frameDS) return false;
+    if (!s_dev) return false;
     IDirect3DSurface9 *rt = nullptr, *ds = nullptr;
-    bool ok = SUCCEEDED(s_dev->GetRenderTarget(0, &rt)) && rt == s_frameRT &&
-              SUCCEEDED(s_dev->GetDepthStencilSurface(&ds)) && ds == s_frameDS;
+    bool ok = SUCCEEDED(s_dev->GetRenderTarget(0, &rt));
+    if (ok && s_frameRT) {
+        ok = rt == s_frameRT;
+        if (ok && s_frameDS) {
+            ok = SUCCEEDED(s_dev->GetDepthStencilSurface(&ds)) && ds == s_frameDS;
+        }
+    } else if (ok) {
+        IDirect3DSurface9* bb = nullptr;
+        ok = SUCCEEDED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb && rt == bb;
+        if (bb) bb->Release();
+    }
     if (rt) rt->Release();
     if (ds) ds->Release();
     return ok;
@@ -1675,6 +1745,22 @@ static void DrawDash(bool depthTest) {
         PanelRoundedRect(0, 0, hw, hh, r, 0.0001f, ((DWORD)a << 24) | (g_cfg.dashColor & 0xFFFFFF));
         PanelRoundedRing(0, 0, hw, hh, r, t, 0.0001f, D3DCOLOR_ARGB(ao, 255, 150, 0));
     }
+    // Reflection stays behind the HUD pixels and writes no depth, so full-strength reflection
+    // cannot replace the instruments drawn over it.
+    {
+        float hw = std::max(0.01f, g_cfg.dashScreenW) * zoom / 2, hh = std::max(0.01f, g_cfg.dashScreenH) * zoom / 2;
+        float r = std::min(hw, hh) * 0.18f;
+        float depth = std::max(0.0045f, g_cfg.dashGlassDepth);
+        D3DSURFACE_DESC d;
+        if (g_cfg.dashReflect > 0.01f && s_mirrorRawValid && s_mirrorRaw &&
+            SUCCEEDED(s_mirrorRaw->GetLevelDesc(0, &d)) && d.Height) {
+            EyePos(s_dashEye.view, s_reflEye);
+            s_reflScale[0] = 1.4f;                                   // about 70 degrees across
+            s_reflScale[1] = 1.4f * (float)d.Width / d.Height;
+            BYTE a = (BYTE)(std::min(1.0f, g_cfg.dashReflect) * 255);
+            PanelRoundedRect(0, 0, hw, hh, r, depth - 0.0002f, D3DCOLOR_ARGB(a, 255, 255, 255), s_mirrorRaw, ReflectionUv);
+        }
+    }
     for (int i = 0; i < DASH_EL_COUNT; i++) {
         const float* e = g_cfg.dashEl[i];
         if (e[2] <= 0.001f || e[0] != e[0] || e[1] != e[1]) continue;
@@ -1710,21 +1796,11 @@ static void DrawDash(bool depthTest) {
             }
         }
     }
-    // Glass in front of the screen and its elements (Display glass depth), blended over them: the
-    // world reflected in it (Display glass reflection), then its sheen (Display glass opacity).
+    // Glass sheen in front of the screen and its elements (Display glass depth), blended over them.
     {
         float hw = std::max(0.01f, g_cfg.dashScreenW) * zoom / 2, hh = std::max(0.01f, g_cfg.dashScreenH) * zoom / 2;
         float r = std::min(hw, hh) * 0.18f;
         float depth = std::max(0.0045f, g_cfg.dashGlassDepth);   // never behind the elements
-        D3DSURFACE_DESC d;
-        if (g_cfg.dashReflect > 0.01f && s_mirrorRawValid && s_mirrorRaw &&
-            SUCCEEDED(s_mirrorRaw->GetLevelDesc(0, &d)) && d.Height) {
-            EyePos(s_dashEye.view, s_reflEye);
-            s_reflScale[0] = 1.4f;                                   // about 70 degrees across
-            s_reflScale[1] = 1.4f * (float)d.Width / d.Height;
-            BYTE a = (BYTE)(std::min(1.0f, g_cfg.dashReflect) * 255);
-            PanelRoundedRect(0, 0, hw, hh, r, depth - 0.0002f, D3DCOLOR_ARGB(a, 255, 255, 255), s_mirrorRaw, ReflectionUv);
-        }
         IDirect3DTexture9* glass = g_cfg.dashGlass > 0.01f ? GlassTexture() : nullptr;
         if (glass) {
             BYTE a = (BYTE)(std::min(1.0f, g_cfg.dashGlass) * 255);
@@ -1959,6 +2035,17 @@ static RECT HudRect(const DashBox& d) {
     return r;
 }
 
+static void ClearHudRect(const RECT& r) {
+    DWORD colorWrite = 0x0f, alphaBlend = TRUE;
+    s_dev->GetRenderState(D3DRS_COLORWRITEENABLE, &colorWrite);
+    s_dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &alphaBlend);
+    s_dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0x0f);
+    s_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    s_dev->ColorFill(s_eyeSurf[2], &r, D3DCOLOR_ARGB(0, 0, 0, 0));
+    s_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, alphaBlend);
+    s_dev->SetRenderState(D3DRS_COLORWRITEENABLE, colorWrite);
+}
+
 // On the Adjust dashboard page (menu open, the HUD on its floating layer): each element's crop
 // outlined on the HUD, the one being adjusted in yellow.
 static void OutlineCrops() {
@@ -2030,6 +2117,12 @@ static void ComposeDash() {
         }
         IDirect3DSurface9* remaining = HudComponents_Remaining();
         if (copied && copiedCount && remaining && SUCCEEDED(s_dev->StretchRect(remaining, nullptr, s_eyeSurf[2], nullptr, D3DTEXF_NONE))) {
+            for (int i = 0; i < DASH_EL_COUNT; i++)
+                if (next[i].ok) {
+                    DashBox d = {PictureX(i, next[i].hud[0]), next[i].hud[1],
+                                 PictureX(i, next[i].hud[2]), next[i].hud[3], 0, true};
+                    ClearHudRect(HudRect(d));
+                }
             std::swap(s_dashTex, s_dashStageTex);
             std::swap(s_dashSurf, s_dashStageSurf);
             memcpy(s_el, next, sizeof(s_el));
@@ -2095,8 +2188,7 @@ static void ComposeDash() {
     // part stays on the floating HUD instead of being cut off.
     for (int i = 0; i < DASH_EL_COUNT; i++)
         if (next[i].ok) {
-            RECT r = HudRect(s_dashBox[i]);
-            s_dev->ColorFill(s_eyeSurf[2], &r, D3DCOLOR_ARGB(0, 0, 0, 0));
+            ClearHudRect(HudRect(s_dashBox[i]));
         }
 }
 
@@ -2545,6 +2637,8 @@ static void DumpEyes() {
     // ComposeDash clears the submitted HUD layer. Keep its source and the assembled display too.
     DumpSurface(s_hudRT, "hud_raw");
     DumpSurface(s_dashSurf, "dash");
+    DumpSurface(s_mirrorRawSurf, "mirror_raw");
+    DumpSurface(s_mirrorSurf, "mirror");
     DumpSurface(s_modOverlaySurf, "overlay");
     if (IDirect3DTexture9* probe = HudProbe_Texture()) {
         IDirect3DSurface9* surface = nullptr;
@@ -2612,10 +2706,12 @@ static bool WriteWsfixInt(const std::string& ini, const char* key, int value) {
 static bool WriteShadowsRes(const std::string& ini, int value) { return WriteWsfixInt(ini, "ShadowsRes", value); }
 
 // The game's physics rate follows the headset. The widescreen fix sets it from its [MISC] SimRate
-// when the game starts (-1 = the desktop monitor's refresh rate: ~103 Hz here against the
-// headset's 72, so a frame got one or two physics steps in an uneven pattern, and motion stepped).
-// Once the headset's rate is known, SimRate is set to a whole multiple of it near 144 Hz (72 -> 144,
-// two steps a frame; 90 -> 180; 120 -> 120), from the next start. [VR] SimRateFromHeadset=0 = off.
+// when the game starts (-1 = the desktop monitor's refresh rate, which need not divide the headset
+// rate evenly). Use the largest whole multiple no higher than 120 Hz (60 -> 120; 72 -> 72; 90 -> 90;
+// 120 -> 120); rates above 120 stay native. Excessive multiples exceed the game's four-step catch-up
+// limit when an XR frame generator reduces application cadence, making the race run in slow motion.
+// Applied from the next start.
+// [VR] SimRateFromHeadset=0 = off.
 static void MatchSimRateToHeadset(const std::string& ini) {
     static bool done;
     static int stableFrames;
@@ -2628,7 +2724,7 @@ static void MatchSimRateToHeadset(const std::string& ini) {
     if (stableFrames < 72) return;   // a second of the same rate
     done = true;
     int headset = (int)lrintf(hz);
-    int target = headset * std::max(1, (int)lrintf(144.0f / (float)headset));
+    int target = SimRateTargetForHeadset(hz);
     int now = (int)GetPrivateProfileIntA("MISC", "SimRate", 0, ini.c_str());
     if (now == target) {
         Log("d3d9: physics rate %d Hz matches the headset's %d Hz (%d steps a frame)", now, headset, target / headset);
@@ -3348,6 +3444,9 @@ float* __cdecl Proxy_NfsmwVr_Setting(const char* name) {
     if (!strcmp(name, "MenuOpen")) return &s_uiMenuOpen;
     if (!strcmp(name, "MirrorBrightness")) return &g_cfg.mirrorBrightness;
     if (!strcmp(name, "MirrorContrast")) return &g_cfg.mirrorContrast;
+    // The one-byte reflection shader patch (game.cpp UpdateMirrorShaderPatch): live, and only from a
+    // copy that found the code it patches, so F4 never saves the key on a build without it.
+    if (!strcmp(name, "MirrorShaders")) return Game_MirrorShaderPatchOk() ? &g_cfg.mirrorShaders : nullptr;
     if (!strcmp(name, "SeatRight")) return &g_seatInput[0];
     if (!strcmp(name, "SeatUp")) return &g_seatInput[1];
     if (!strcmp(name, "SeatForward")) return &g_seatInput[2];

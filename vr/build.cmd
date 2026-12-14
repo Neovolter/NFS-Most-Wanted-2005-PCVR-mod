@@ -1,10 +1,14 @@
 @echo off
 rem Builds bin\d3d9.dll (x86) and bin\nfsmw_vr_host.exe (x64, the OpenXR bridge for
-rem 64-bit-only runtimes such as SteamVR) with the VS2017 Build Tools.
+rem 64-bit-only runtimes such as SteamVR) with the detected Visual Studio Build Tools.
 setlocal
-set "VCDIR=C:\Program Files (x86)\Microsoft Visual Studio\2017\BuildTools\VC\Auxiliary\Build"
-if not exist "%VCDIR%\vcvars32.bat" (
-  echo vcvars32.bat not found - edit build.cmd to point at your Visual Studio install
+set "VCDIR="
+if exist "C:\Program Files (x86)\Microsoft Visual Studio\2017\BuildTools\VC\Auxiliary\Build\vcvars32.bat" set "VCDIR=C:\Program Files (x86)\Microsoft Visual Studio\2017\BuildTools\VC\Auxiliary\Build"
+if not defined VCDIR if exist "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars32.bat" set "VCDIR=C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build"
+if not defined VCDIR if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars32.bat" set "VCDIR=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build"
+if not defined VCDIR if exist "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars32.bat" set "VCDIR=C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build"
+if not defined VCDIR (
+  echo vcvars32.bat not found - install Visual Studio Build Tools
   exit /b 1
 )
 cd /d "%~dp0"

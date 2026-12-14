@@ -16,8 +16,15 @@ void Game_RenderedFov(float* tanX, float* tanY);
 // Called by the Present hook after the frame has been submitted.
 void Game_EndOfFrame();
 
+// True while an enabled third-person cinematic owns the player camera.
+bool Game_CinematicCameraThisFrame();
+
 // Toggles the level-horizon camera at runtime.
 void Game_ToggleLevel();
 
 // Debug: toggles stereo rendering (VR stays on, game renders mono screen).
 void Game_ToggleStereo();
+
+// True when this copy can patch the game's reflection shader branch: the setting export hands
+// MirrorShaders out only then, so the F4 menu never saves the key on a build without the patch.
+bool Game_MirrorShaderPatchOk();

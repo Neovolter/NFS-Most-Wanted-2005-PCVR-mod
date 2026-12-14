@@ -64,8 +64,21 @@ static void TestLayerChain() {
     assert(ReadLibraryPath("C:\\L\\x.json", m) == "C:\\L\\.\\x.dll" && JsonString(m, "enable_environment").empty());
 }
 
+static void TestBridgeFallbackPolicy() {
+    int configured = g_cfg.bridge;
+    g_cfg.bridge = -1;
+    assert(ShouldTryBridge(false, false)); // auto retries when a discovered 32-bit runtime fails
+    assert(!ShouldTryBridge(false, true)); // an explicit runtime override stays in-process
+    g_cfg.bridge = 0;
+    assert(!ShouldTryBridge(false, false)); // explicit opt-out is preserved
+    g_cfg.bridge = 1;
+    assert(ShouldTryBridge(true, true)); // explicit bridge selection is preserved
+    g_cfg.bridge = configured;
+}
+
 int main() {
     TestLayerChain();
+    TestBridgeFallbackPolicy();
     s.session = (XrSession)1; s.running = true;
     xrPollEvent = Poll; xrWaitFrame = Wait; xrBeginFrame = Begin;
     xrLocateSpace = Space; xrLocateViews = Views; xrEndFrame = End;

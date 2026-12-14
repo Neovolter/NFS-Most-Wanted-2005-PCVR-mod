@@ -1,3 +1,37 @@
+### v0.31 merged follow-up
+
+- **Mirror world, live in the menu:** `MirrorShaders` has an F4 > VR row ("Road and world in the
+mirrors (full shaders)"), so the game's cut-down mirror image can be turned on or off while
+driving instead of by editing `nfsmw_vr.ini`. Like the other rows there it acts immediately, is
+saved when the menu closes, and greys out (with help text) on a VR build that cannot patch this
+copy of the game: the row is only offered while the game's shader branch is in a state the mod
+can handle, and the log says when it is not. A page reset leaves the player's setting alone (a
+build without the patch would otherwise save 1 over it); the row's own reset arrow still
+restores the default. Saving a setting the running mod did not hand over is skipped for every
+bridged row, so a placeholder value can no longer be written by a reset or by closing the menu.
+- **Side mirrors:** separate left and right glass now use their own rear-view slice and reverse it
+  correctly; `MirrorFlip` works for those cars. Cars whose two mirrors share one glass keep the
+  full image.
+- **Mirror image proportions:** the square rear-view texture is cropped to each mirror glass's
+  aspect ratio instead of being stretched across it. The game-world and headset-eye projections
+  are unchanged. The rear view now refreshes every other frame by default to reduce cockpit render
+  cost; set `RearViewEvery=1` for full-rate mirror updates.
+- **Mirror world detail:** `[VR] MirrorShaders=1` (the default) keeps the game's full reflection
+  shader path while VR mirrors are enabled, so the road and world are not reduced to sky and
+  nearby props. The fix is the one-byte `0x6DABD6` branch patch in `speed.exe` v1.3
+  (`je` -> `jmp`, `74 24` -> `EB 24`), applied only while mirrors are active and restored
+  afterward. This follows the `RestoreShaders` approach in
+  [HD Reflections](https://github.com/osdever/NFSMWHDReflections) (credit: osdever,
+  GPL-3.0); the patch itself is applied independently here with attribution.
+  `MirrorShaders=0` leaves the game's reduced path in place.
+- **SteamVR startup:** `Bridge=auto` now falls back to the 64-bit helper when a matching 32-bit
+  runtime is registered but fails OpenXR initialization. This lets the VR mirror path activate
+  instead of silently running flat; an explicit `XR_RUNTIME_JSON` override remains in-process.
+- **Flat-screen cockpit:** dashboard and other driver-view extras now detect the player view before
+  VR eyes start, so they also render without a headset.
+- **Debug repair:** repairing a blown engine refreshes input-block ownership, avoiding a car left
+  with locked controls.
+
 ### v0.30.0: the HUD's own parts on the in-car display
 
 - **Sharp in-car display** (VR, `[VR] DashRenderer=1`, on by default): the minimap, cop radar,
@@ -376,13 +410,16 @@
 - **The GPU wait no longer burns a core:** it spun on the fence at full speed every frame before
   the hand-off. It now spins for 1.5 ms (the usual wait is ~0.5 ms), then hands its core to any other
   ready thread between checks (the game's, SteamVR's, Link's), with no added delay when none waits.
-- **Physics rate follows the headset:** the widescreen fix sets the game's physics rate from its
-  [MISC] SimRate at start, and -1 (its setting here) means the desktop monitor's refresh rate: ~103 Hz
-  against the headset's 72, so each frame got one or two physics steps in an uneven pattern and
-  motion moved in steps (climbing a slope felt like stairs). The VR plugin now reads the headset's
-  refresh rate (the 64-bit bridge passes it on) and sets SimRate to a whole multiple of it near
-  144 Hz (72 -> 144, two steps every frame; 90 -> 180; 120 -> 120), from the next start, logged.
-  `[VR] SimRateFromHeadset=0` leaves SimRate alone. Needs the updated nfsmw_vr_host.exe.
+- **Physics rate follows the headset without excessive catch-up:** the widescreen fix sets the
+  game's physics rate from its [MISC] SimRate at start, and -1 (its setting here) means the desktop
+  monitor's refresh rate, which need not divide the headset's rate evenly. A controlled delayed-frame
+  reproduction also showed that 180 Hz physics runs at about 48% real time when frames arrive every
+  ~45 ms, because almost every frame reaches the game's four-step catch-up limit; 90 Hz physics
+  reached about 98% real time under the same delay. The VR plugin now reads the headset's rate (the
+  64-bit bridge passes it on) and sets SimRate to the largest whole multiple no higher than 120 Hz
+  (30 -> 120; 50 -> 100; 60 -> 120; 72 -> 72; 90 -> 90; 120 -> 120). Rates above 120 Hz stay native.
+  The change is logged and applies from the next start. `[VR] SimRateFromHeadset=0` leaves SimRate
+  alone. Needs the updated nfsmw_vr_host.exe.
 - **Mirrors on more cars:** the glass search groups only connected triangles in one plane, so a
   piece elsewhere in the same plane can't stretch the glass past a mirror's size. The Punto's and the
   GTO's interior mirrors are found now; the BMW M3's and Elise's right side mirrors match their left.

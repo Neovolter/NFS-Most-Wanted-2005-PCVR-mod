@@ -8,17 +8,35 @@ volatile uint8_t gameAddressPadding[0x600000];
 static double testTime = 1;
 void Log(const char*, ...) {}
 void ConfigFile(const char*, char* out, bool) { strcpy(out, "missing-cockpit-test.ini"); }
-void D3D_AddMirror(void*, const float*, int, const float*, int) {}
-void D3D_RegisterMirrorGlass(void*, int, int, const float*, const uint16_t*, int) {}
+void D3D_AddMirror(void*, const float*, int, const float*, int, float) {}
+struct CapturedGlass {
+    void* ib;
+    int first;
+    float basis[14];
+};
+static std::vector<CapturedGlass> capturedGlass;
+void D3D_RegisterMirrorGlass(void* ib, int first, int, const float* basis, const uint16_t*, int) {
+    CapturedGlass call = {ib, first, {}};
+    memcpy(call.basis, basis, sizeof(call.basis));
+    capturedGlass.push_back(call);
+}
 static void* capturedCornerIb;
 static int capturedCornerFirst;
 static float capturedCorners[8];
-void D3D_SetGlassCorners(void* ib, int first, const float* uv) {
+static float capturedCornerAspect;
+static bool capturedCornerCropInVertices;
+void D3D_SetGlassCorners(void* ib, int first, const float* uv, float aspect, bool cropInVertices) {
     capturedCornerIb = ib;
     capturedCornerFirst = first;
+    capturedCornerAspect = aspect;
+    capturedCornerCropInVertices = cropInVertices;
     memcpy(capturedCorners, uv, sizeof(capturedCorners));
 }
-void D3D_AddMirrorGlassPart(void*, int, const float*, const uint16_t*, int) {}
+void D3D_AddMirrorGlassPart(void* ib, int first, const float* basis, const uint16_t*, int) {
+    CapturedGlass call = {ib, first, {}};
+    memcpy(call.basis, basis, sizeof(call.basis));
+    capturedGlass.push_back(call);
+}
 void D3D_RegisterWheelDraw(void*, int) {}
 void D3D_AddDash(void*, const float*, const float*, const float*, const float*) {}
 static std::vector<float> capturedColor;
@@ -29,6 +47,8 @@ void D3D_AddColorTris(void*, const float* xyz, int triangles, uint32_t) {
 }
 void D3D_AddCustomDriver(void*, const float*, const CustomDriver::Controls&) {}
 void D3D_DrawOverlay(const float*, int, uint32_t) {}
+static bool testCinematicCamera;
+bool Game_CinematicCameraThisFrame() { return testCinematicCamera; }
 
 static uint8_t connData[0x500], anchorData[0xD0], moverData[16];
 static void* moverVtbl[8];
@@ -612,6 +632,113 @@ static void TestMirrorGlass() {
     Check(mirror::InBodyMirrorRegion(in, 1.0f) && !mirror::InBodyMirrorRegion(in, -1.0f) && !mirror::InBodyMirrorRegion(low, 1.0f), "mirror glass 8");
 }
 
+static void TestSideMirrorRegistrationCrop() {
+    static uint8_t solid[0x100], plat[0x40], entry[kEntrySize], format[16];
+    static float verts[8 * 3];
+    static uint16_t indices[12];
+    static FakeIb ib;
+    auto glass = [](int side) {
+        MirrorGlass g;
+        g.ok = true;
+        g.centre = {0.5f, side == 0 ? 0.8f : -0.8f, 0.8f};
+        g.normal = {-1, 0, 0};
+        g.u = {0, -1, 0};
+        g.v = {0, 0, 1};
+        g.halfU = 0.1f;
+        g.halfV = 0.06f;
+        return g;
+    };
+    auto axis = [](const V3& p, int c) { return c == 0 ? p.x : c == 1 ? p.y : p.z; };
+    auto resetMesh = [&](int onlySide) {
+        bool both = onlySide < 0;
+        memset(solid, 0, sizeof(solid));
+        memset(plat, 0, sizeof(plat));
+        memset(entry, 0, sizeof(entry));
+        memset(format, 0, sizeof(format));
+        const float corner[4][2] = {{-1, 1}, {1, 1}, {1, -1}, {-1, -1}};
+        for (int slot = 0; slot < (both ? 2 : 1); slot++) {
+            int side = both ? slot : onlySide;
+            MirrorGlass g = glass(side);
+            for (int k = 0; k < 4; k++)
+                for (int c = 0; c < 3; c++)
+                    verts[(slot * 4 + k) * 3 + c] = axis(g.centre, c) + axis(g.u, c) * corner[k][0] * g.halfU +
+                                                    axis(g.v, c) * corner[k][1] * g.halfV;
+        }
+        const uint16_t quad[6] = {0, 1, 2, 0, 2, 3};
+        memcpy(indices, quad, sizeof(quad));
+        if (both) {
+            for (int k = 0; k < 6; k++) indices[6 + k] = quad[k] + 4;
+            memcpy(ib.data, indices, sizeof(indices));
+            ib.size = sizeof(indices);
+        } else {
+            memcpy(ib.data, indices, sizeof(quad));
+            ib.size = sizeof(quad);
+        }
+        At<uint8_t*>(solid, kSolidPlat) = plat;
+        At<int>(plat, kPlatNumEntries) = 1;
+        At<uint8_t*>(plat, kPlatEntries) = entry;
+        At<uint16_t*>(plat, kPlatIndices) = indices;
+        At<IDirect3DIndexBuffer9*>(plat, kPlatIndexBuffer) = &ib;
+        At<int>(plat, kPlatNumIndices) = both ? 12 : 6;
+        At<int>(format, 8) = 12;
+        At<uint8_t*>(entry, kEntryFormat) = format;
+        At<int>(entry, kEntryTris) = both ? 4 : 2;
+        At<int>(entry, kEntryFirstIndex) = 0;
+        At<float*>(entry, kEntryVertices) = verts;
+        At<int>(entry, kEntryVertexBytes) = (both ? 8 : 4) * 12;
+        capturedGlass.clear();
+    };
+    auto checkCrop = [&](const CapturedGlass& call, int side, float width) {
+        float expected0, expected1;
+        SideMirrorRange(side, &expected0, &expected1);
+        const float* b = call.basis;
+        float actual0 = b[11];
+        float actual1 = b[12];
+        Near(std::min(actual0, actual1), std::min(expected0, expected1), "registered mirror crop starts at the configured edge");
+        Near(std::max(actual0, actual1), std::max(expected0, expected1), "registered mirror crop has the configured width exactly once");
+        Near(fabsf(actual1 - actual0), width, "registered mirror crop width is not squared");
+    };
+    for (float width : {0.6f, 1.0f}) {
+        g_cfg.sideMirrorWidth = width;
+        for (bool flip : {false, true}) {
+            g_cfg.mirrorFlip = flip;
+            for (int side = 0; side < 2; side++) {
+                resetMesh(side);
+                SolidInfo separate{};
+                strcpy((char*)separate.name, "CROPTEST_KIT00_LEFT_SIDE_MIRROR_A");
+                separate.mirrorKind = 1;
+                separate.glass[side] = glass(side);
+                RegisterGlassEntry(solid, separate, side);
+                Check(capturedGlass.size() == 1, "separate glass entry registered");
+                checkCrop(capturedGlass[0], side, width);
+            }
+            resetMesh(-1);
+            SolidInfo shared{};
+            strcpy((char*)shared.name, "CROPTEST_KIT00_BODY_A");
+            shared.glass[0] = glass(0);
+            shared.glass[1] = glass(1);
+            Check(RegisterSharedGlass(solid, shared), "shared glass entry registered");
+            Check(capturedGlass.size() == 2, "both shared glass parts registered");
+            checkCrop(capturedGlass[0], 0, width);
+            checkCrop(capturedGlass[1], 1, width);
+
+            resetMesh(-1);
+            SolidInfo split{};
+            strcpy((char*)split.name, "CROPTEST_KIT00_BODY_A");
+            split.glass[0] = glass(0);
+            split.glass[1] = glass(1);
+            const bool need[2] = {true, true};
+            SplitSharedGlass(solid, split, need);
+            Check(capturedGlass.size() == 2, "both split glass parts registered");
+            checkCrop(capturedGlass[0], 0, width);
+            checkCrop(capturedGlass[1], 1, width);
+            delete split.split;
+        }
+    }
+    capturedGlass.clear();
+    g_cfg = Config{};
+}
+
 // The levelled camera stays upright when the car is on its roof (rolled 180 degrees), and a
 // half-levelled one keeps half the roll.
 static void TestLevelUpsideDown() {
@@ -803,16 +930,32 @@ int main() {
     {
         SolidInfo info{};
         static int leftIb, rightIb;
+        info.mirrorKind = 1;
         info.glassIb[0] = &leftIb;
         info.glassIb[1] = &rightIb;
+        info.glass[0] = {true, {}, {}, {}, {}, 0.1f, 0.06f, {}};
+        info.glass[1] = {true, {}, {}, {}, {}, 0.1f, 0.06f, {}};
         info.glassFirsts[0] = {7};
         info.glassFirsts[1] = {19};
         SideMirrorView(info, 0);
         Check(capturedCornerIb == &leftIb && capturedCornerFirst == 7, "left mirror keeps its own draw registration");
+        Near(capturedCornerAspect, 0.1f / 0.06f, "mirror aspect follows glass geometry");
+        Check(!capturedCornerCropInVertices, "separate mirror crops in its shader corners");
+        float l0, l1;
+        SideMirrorRange(0, &l0, &l1);
+        float leftExpected[8] = {l0, 0, l1, 0, l0, 1, l1, 1};
+        Check(memcmp(capturedCorners, leftExpected, sizeof(leftExpected)) == 0, "separate left mirror receives its rear-camera crop");
         SideMirrorView(info, 1);
         Check(capturedCornerIb == &rightIb && capturedCornerFirst == 19, "right mirror keeps its own draw registration");
+        float r0, r1;
+        SideMirrorRange(1, &r0, &r1);
+        float rightExpected[8] = {r0, 0, r1, 0, r0, 1, r1, 1};
+        Check(memcmp(capturedCorners, rightExpected, sizeof(rightExpected)) == 0, "separate right mirror receives its rear-camera crop");
+        info.mirrorKind = 2;
+        SideMirrorView(info, 0);
         const float full[8] = {0, 0, 1, 0, 0, 1, 1, 1};
-        Check(memcmp(capturedCorners, full, sizeof(full)) == 0, "side mirror crop is not applied twice in shader corners");
+        Check(memcmp(capturedCorners, full, sizeof(full)) == 0, "shared mirror keeps the baked crop and uses full shader corners");
+        Check(capturedCornerCropInVertices, "shared mirror crops the per-vertex source coordinates");
     }
     g_cfg = Config{};
     TestWheelOctants();
@@ -821,6 +964,20 @@ int main() {
     TestEditsText();
     TestLevelUpsideDown();
     TestMirrorGlass();
+    {
+        mirror::UvRect fit = mirror::FitUvRect(0.4f, 0.0f, 1.0f, 1.0f, 1.0f, 5.0f / 3.0f);
+        Near(fit.u0, 0.4f, "aspect crop preserves side-mirror slice start");
+        Near(fit.u1, 1.0f, "aspect crop preserves side-mirror slice end");
+        Near(fit.v0, 0.32f, "wide mirror crops vertical source margins");
+        Near(fit.v1, 0.68f, "wide mirror keeps a centered vertical source crop");
+
+        fit = mirror::FitUvRect(1.0f, 0.0f, 0.4f, 1.0f, 2.0f, 0.8f);
+        Near(fit.u0, 0.9f, "aspect crop preserves reversed UV orientation");
+        Near(fit.u1, 0.5f, "narrow mirror crops the source horizontally");
+        Near(fit.v0, 0.0f, "horizontal crop preserves vertical bounds");
+        Near(fit.v1, 1.0f, "horizontal crop preserves vertical bounds");
+    }
+    TestSideMirrorRegistrationCrop();
     testTime = Now();
     static_assert(sizeof(void*) == 4, "test the game's 32-bit layout");
     Check((uintptr_t)gameAddressPadding < kFindConn &&
@@ -878,6 +1035,17 @@ int main() {
     At<M4>(connData, kConnRenderMatrix).m[3][0] = 300;
     w = Apply();
     Near(w.m[3][0], 300.5f, "hood camera selects current render transform");
+
+    s_head.cam[0] = 0.2f; s_head.cam[1] = -0.1f; s_head.cam[2] = 1.0f;
+    testCinematicCamera = true;
+    M4 thirdPerson = Identity();
+    thirdPerson.m[3][0] = 42.0f;
+    Check(!Cockpit_ApplySeat(thirdPerson), "enabled cinematic camera is not replaced by the driver seat");
+    Check(thirdPerson.m[3][0] == 42.0f && thirdPerson.m[0][0] == 1.0f,
+          "cinematic camera transform stays unchanged");
+    testCinematicCamera = false;
+    w = Apply();
+    Near(w.m[3][0], 300.5f, "near first-person camera still uses the seat after the cinematic");
 
     // An unloaded/replaced car or a different anchor must never use a cached connection pointer.
     loadedConn = nullptr;

@@ -108,7 +108,7 @@ struct Config {
     unsigned dashColor = 0x3C3F44u;       // the display's colour (DashColor, hex RRGGBB): the game's HUD gray
     float dashGlass = 0.05f;              // the glass sheen over the display and its elements: its opacity (0 = none)
     float dashGlassDepth = 0.01f;         // ... how far in front of the display (m)
-    float dashReflect = 0.05f;             // ... the world (the rear view picture) reflected in it: strength (0 = none)
+    float dashReflect = 0.05f;             // the rear-view picture reflected in the display glass: strength (0 = none)
     float wheelPivot[2] = {0, 0};         // the steering wheel's turning centre moved right, up in its plane (m; per car, [WheelPivot])
     float wheelPosition[2] = {0, 0};      // move the wheel itself right, up (m; per car, [WheelPosition])
     float dashScreenW = 0.30f, dashScreenH = 0.13f;   // ... its size (m, at zoom 1; per car in [Dash]), centred on the panel's anchor
@@ -126,7 +126,7 @@ struct Config {
     float headSize = 0.25f;          // how far down from the top of the driver model the head reaches (m)
     bool  sharedViewsOnce = true;    // rear view and environment map rendered once a frame, not per eye
     int   envMapFacesPerFrame = 2;   // environment map cube faces refreshed per VR frame (1..6, 6 = every face every frame)
-    float rearViewEvery = 1.0f;      // the rear view is rendered every Nth VR frame (1 = every frame; live)
+    float rearViewEvery = 2.0f;      // the rear view is rendered every Nth VR frame (1 = every frame; live)
     float sharedShadows = 1.0f;      // the sun shadow map drawn for the first eye only; the second eye reuses it (0/1, live)
     float anisotropic = 4.0f;        // anisotropic filtering: 0 off, 1 2x, 2 4x, 3 8x, 4 16x (live from F4)
     float simRateFromHeadset = 1.0f; // the widescreen fix's SimRate set to a multiple of the headset's rate (next start)
@@ -139,6 +139,7 @@ struct Config {
     bool  sunGlare = false;          // the screen-space sun glare in the headset (always shown on a flat screen)
     bool  stableReflections = true; // reflections use the seat's view, not the head's (they sit still as the head moves)
     bool  mirrors = true;            // the game's rear view on the interior rear view mirror (VR), no HUD mirror
+    float mirrorShaders = 1.0f;      // keep the full reflection shaders so the mirrors draw the road/world
     bool  gameMirrors = true;        // the game's side mirror glass shows the rear view (VR); off = vanilla side mirrors
     char  gameMirrorsSkip[512] = {}; // cars (model names, comma separated) whose side mirrors stay vanilla
     bool  mirrorFlip = false;        // flip the mirror image left-right (shows the rear view unmirrored)
@@ -158,6 +159,7 @@ extern Config g_cfg;
 enum { DASH_EL_MAP, DASH_EL_RADAR, DASH_EL_SPEEDO, DASH_EL_PURSUIT, DASH_EL_BOARD, DASH_EL_MSG, DASH_EL_COUNT };
 extern const char* const kDashElKey[6];     // ini key part: Map, Radar, Speedo, Pursuit, Board, Msg (messages)
 void LoadConfig();
+int SimRateTargetForHeadset(float hz);
 
 // Directory containing speed.exe (with trailing backslash).
 const char* GameDir();

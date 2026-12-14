@@ -615,6 +615,7 @@ void PlayerEngineStep(uint8_t* eng) {
         void* damage = PlayerDamageable(eng);
         if (damage) ((Void_t)Vtbl(damage)[4])(damage);   // ResetDamage, repairs the engine too
         else ((Void_t)kRepair)(eng + kER_EngineDamage);
+        UpdateInputBlock(eng);
         s.heat = 0.0f;
         s.heatStep = 0;
     }

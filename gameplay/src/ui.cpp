@@ -184,7 +184,7 @@ constexpr struct {
     {MOD_VR, "DashGlassDepth", 0.01f}, {MOD_VR, "DashReflect", 0.05f},
     {MOD_VR, "DashYaw", 0.0f}, {MOD_VR, "DashPitch", 0.0f}, {MOD_VR, "DashRoll", 0.0f},
     {MOD_VR, "Anisotropic", 0.0f}, {MOD_VR, "ShadowRes", 2.0f},
-    {MOD_VR, "RearViewEvery", 1.0f}, {MOD_VR, "DepthSplit", 1.0f}, {MOD_VR, "SharedShadows", 1.0f},
+    {MOD_VR, "RearViewEvery", 2.0f}, {MOD_VR, "DepthSplit", 1.0f}, {MOD_VR, "SharedShadows", 1.0f},
     {MOD_FFB, "ParkingFriction", 0.2f},
     {MOD_FFB, "TyreScrub", 0.15f},
     {MOD_FFB, "Caster", 0.2f}, {MOD_FFB, "CarWeight", 0.5f}, {MOD_FFB, "LoadSensitivity", 1.0f},
@@ -198,6 +198,7 @@ constexpr struct {
     {MOD_VR, "ShowCustomDriverModel", 0.0f},
     {MOD_VR, "AnimatedDriverSpread", 1.0f},
     {MOD_VR, "AnimatedDriverSave", 0.0f},
+    {MOD_VR, "MirrorShaders", 1.0f},
 };
 enum {
     FFB_GAIN, FFB_ALIGNING, FFB_CENTERING, FFB_DAMPING, FFB_FRICTION, FFB_SOFTLOCK,
@@ -232,10 +233,11 @@ enum {
     VR_COCKPITHANDBRAKE = VR_WHEELPOSITION + 2, VR_COCKPITSHIFTUP, VR_COCKPITSHIFTDOWN,
     VR_SHOWCUSTOMDRIVER,
     VR_ANIMATEDDRIVERSPREAD, VR_ANIMATEDDRIVERSAVE,
+    VR_MIRRORSHADERS,
     EXT_COUNT
 };
 static_assert(sizeof(kExt) / sizeof(kExt[0]) == EXT_COUNT, "kExt and the EXT enum differ");
-static_assert(VR_ANIMATEDDRIVERSAVE == EXT_COUNT - 1, "animated driver setting must match its bridge entry");
+static_assert(VR_MIRRORSHADERS == EXT_COUNT - 1, "MirrorShaders must match its bridge entry");
 // Each block of the EXT enum names the kExt entry at its index (a row pointing at its neighbour
 // made every dashboard setting move another element).
 constexpr bool KeyIs(const char* a, const char* b) { return *a == *b && (!*a || KeyIs(a + 1, b + 1)); }
@@ -760,6 +762,7 @@ const Item kItems[] = {
     {NUMBER, "Steering wheel rendered in front of HUD", "VR", "WheelOverHud", &s_ext[VR_WHEELOVERHUD], 0.0f, 1.0f, 1.0f, 1, "%.0f", BF_ONOFF},
     {NUMBER, "Mirror brightness", "VR", "MirrorBrightness", &s_ext[VR_MIRRORBRIGHTNESS], 0.5f, 3.0f, 0.05f, 100, "%.0f%%", 0},
     {NUMBER, "Mirror contrast", "VR", "MirrorContrast", &s_ext[VR_MIRRORCONTRAST], 0.5f, 3.0f, 0.05f, 100, "%.0f%%", 0},
+    {NUMBER, "Road and world in the mirrors (full shaders)", "VR", "MirrorShaders", &s_ext[VR_MIRRORSHADERS], 0.0f, 1.0f, 1.0f, 1, "%.0f", BF_ONOFF},
     {NUMBER, "Near clip plane", "VR", "NearZ", &s_ext[VR_NEARZ], 0.001f, 0.25f, 0.001f, 100, "%.1f cm", 0},
     RESET_,
 
@@ -927,8 +930,13 @@ std::vector<int> PageRows() {
 
 bool Selectable(int i) { return kItems[i].kind != HEADER && kItems[i].kind != PAGE; }
 
+void CancelCapture();
+void StopRename();
+
 // Opens a page by its title, on the item last selected there (else its first item).
 void SetPage(const char* title) {
+    CancelCapture();
+    StopRename();
     s_menu.selOnPage[s_menu.page] = s_menu.sel;
     for (int i = 0; i < kNumItems; i++)
         if (kItems[i].kind == PAGE && strcmp(kItems[i].label, title) == 0) s_menu.page = i;
@@ -1362,6 +1370,9 @@ const void* const kKeptOnReset[] = {
     &g_cfg.wheelRotation, &g_cfg.steeringLock, &g_cfg.steerDeadzone, &g_cfg.pedalDeadzone,
     &g_cfg.gameController, &g_cfg.menuController, &g_cfg.menuAxes,
     &s_ext[FFB_DEVICE], &s_ext[FFB_INVERT], &s_ext[FFB_GAIN], &s_ext[FFB_MINFORCE],
+    // MirrorShaders: a page reset would save 1 through a VR build whose copy cannot patch the
+    // shaders (or isn't the one running): its own row still resets it, the page reset leaves it.
+    &s_ext[VR_MIRRORSHADERS],
 };
 
 bool KeptOnReset(const Item& it) {
@@ -1821,6 +1832,9 @@ void Save() {
         int ext = ExtIndex(it.value);
         if (ext >= 0) {
             if (ext == VR_ANIMATEDDRIVERSPREAD) continue; // explicit per-car Save, never global
+            // Never save a value for a setting the running mod did not hand over: the menu's copy is
+            // then a placeholder (MirrorShaders says 1 because that is the shipped default), and a
+            // build without the feature would write it on as if the player had asked for it.
             if (ExtSetting(ext)) writes.push_back({ExtIniPath(ext), it.section, it.key, text});
             continue;
         }
@@ -2182,6 +2196,7 @@ const struct {
     {&s_ext[VR_EDITMODE], "How much one pick selects: one triangle, all within 2 / 5 / 10 cm, the connected piece (a gauge, a wheel spoke) or the whole draw entry. Also Left / Right while picking."},
     {&s_ext[VR_MIRRORBRIGHTNESS], "Brightness of the rear view in the side mirrors and the rear view mirror."},
     {&s_ext[VR_MIRRORCONTRAST], "Contrast of the rear view in the side mirrors and the rear view mirror."},
+    {&s_ext[VR_MIRRORSHADERS], "Keeps the game's full reflection shaders while the mirrors are on, so they show the road and the world instead of only the sky and nearby props. 0 = the game's cut-down mirror image. Live, like the rows above; the log names it when this copy cannot patch the game's shaders."},
     {&s_ext[VR_NEARZ], "Closest distance drawn. Lower it if the dashboard or wheel near your eyes is cut off; very low values can make distant surfaces flicker."},
     {&g_cfg.recenterVr, "Recentres the VR view, like the VR mod's F8. Works while driving and in menus."},
     {&g_cfg.seat[0], "Moves the VR seat (cockpit camera) forward while held. Saved per car."},
