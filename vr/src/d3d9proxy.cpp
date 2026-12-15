@@ -122,6 +122,7 @@ static bool s_inAdaptiveReset = false;
 // shrinks the real back buffer without telling the game, so the game keeps emitting viewports/scissor in this
 // space. Every adaptive step is a uniform scale of this baseline, so they can be remapped to the live buffer.
 static UINT s_gameBBW = 0, s_gameBBH = 0;
+static IDirect3DSurface9* s_bbSurface = nullptr;  // live back-buffer surface; remap only applies to it
 // [VR] EyeMsaa cap validation (Codex P2): the IDirect3D9 + adapter/type are captured at device
 // creation so AdjustPresentParams can verify the chosen MSAA count is actually supported.
 static IDirect3D9* s_d3d = nullptr;
@@ -3079,6 +3080,7 @@ public:
             ReleaseEyeTargets();
             ResetMirrorRegistrations();
             ReleaseDeviceResources(true);
+            if (s_bbSurface) { s_bbSurface->Release(); s_bbSurface = nullptr; }
             real->Release();
             s_dev = nullptr;
             s_wrap = nullptr;
@@ -3105,6 +3107,14 @@ public:
                 s_gameBBW = pp->BackBufferWidth;
                 s_gameBBH = pp->BackBufferHeight;
             }
+            // Capture the live back-buffer surface so the viewport/scissor remap only applies when the
+            // game is rendering to the back buffer (Codex P2: a shadow-map or other off-screen RT of a
+            // different size must not be scaled by the adaptive step).
+            IDirect3DSurface9* bb = nullptr;
+            if (SUCCEEDED(real->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+                if (s_bbSurface) s_bbSurface->Release();
+                s_bbSurface = bb;  // GetBackBuffer AddRef's; we own this reference
+            }
         }
         return hr;
     }
@@ -3125,19 +3135,33 @@ public:
         h = (T)((float)h * fy);
     }
 
+    // Only remap when the active render target is the back buffer (Codex P2): a shadow map or any
+    // other off-screen target of a different size must not be scaled by the adaptive step.
+    bool CurrentRTIsBackBuffer() {
+        IDirect3DSurface9* rt = nullptr;
+        bool isBB = false;
+        if (SUCCEEDED(real->GetRenderTarget(0, &rt)) && rt) {
+            isBB = (rt == s_bbSurface);
+            rt->Release();
+        }
+        return isBB;
+    }
+
     HRESULT STDMETHODCALLTYPE SetViewport(CONST D3DVIEWPORT9* vp) override {
         D3DVIEWPORT9 r = *vp;
-        RemapRectToCurrentBB(r.X, r.Y, r.Width, r.Height);
+        if (CurrentRTIsBackBuffer()) RemapRectToCurrentBB(r.X, r.Y, r.Width, r.Height);
         return real->SetViewport(&r);
     }
 
     HRESULT STDMETHODCALLTYPE SetScissorRect(CONST RECT* rect) override {
         if (!rect) return real->SetScissorRect(rect);
         RECT r = *rect;
-        LONG w = r.right - r.left, h = r.bottom - r.top;
-        RemapRectToCurrentBB(r.left, r.top, w, h);
-        r.right = r.left + w;
-        r.bottom = r.top + h;
+        if (CurrentRTIsBackBuffer()) {
+            LONG w = r.right - r.left, h = r.bottom - r.top;
+            RemapRectToCurrentBB(r.left, r.top, w, h);
+            r.right = r.left + w;
+            r.bottom = r.top + h;
+        }
         return real->SetScissorRect(&r);
     }
 
@@ -3479,6 +3503,12 @@ static void UpdateAdaptiveResolution(float frameMs, float budgetMs) {
             // state untouched means the next sustained window retries the same step instead of getting stuck
             // on a scale that was never realized (which would also leave g_cfg.resolutionScale out of sync
             // with the real back-buffer size).
+            // KNOWN LIMITATION (Codex P2, deferred): D3D9 requires all D3DPOOL_DEFAULT resources released
+            // before Reset. ConvertPool turns the game's MANAGED textures into DEFAULT, and at this
+            // out-of-band adaptive step the game still holds them, so the Reset can theoretically fail
+            // (the failure path already logs "failed: Reset -> 0x%08lx (will retry)"). In the tested
+            // config the adaptive Resets succeed; a full fix needs the game's own resource teardown/
+            // recreate around this reset, which a proxy cannot safely perform. Feature is experimental/opt-in.
             // s_inAdaptiveReset tells DeviceWrap::Reset this is our out-of-band step, so it must NOT treat
             // the new (smaller) size as the game's baseline - the game still believes it has s_gameBBW/H.
             s_inAdaptiveReset = true;
@@ -3525,6 +3555,12 @@ static HRESULT WINAPI hkCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE t
     // Seed the game back-buffer baseline from the initial device creation so adaptive-resolution
     // remapping has a valid reference even if the game never issues a Reset (Codex P2 finding).
     if (!s_inAdaptiveReset) { s_gameBBW = pp->BackBufferWidth; s_gameBBH = pp->BackBufferHeight; }
+    // Capture the back-buffer surface so the viewport/scissor remap can tell it apart from other RTs.
+    IDirect3DSurface9* bb = nullptr;
+    if (SUCCEEDED(dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+        if (s_bbSurface) s_bbSurface->Release();
+        s_bbSurface = bb;
+    }
     return hr;
 }
 
