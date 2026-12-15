@@ -2806,6 +2806,10 @@ static void AdjustPresentParams(D3DPRESENT_PARAMETERS* pp) {
     // count than the game asked for (both are supported for the format), so no device query is needed.
     if (g_cfg.eyeMsaa >= 0) {
         D3DMULTISAMPLE_TYPE req = pp->MultiSampleType;
+        // D3DMULTISAMPLE_NONMASKABLE is enum 1 (not a concrete sample count the driver may have chosen
+        // arbitrarily). It provides no usable antialiasing to preserve, so treat it as no-AA for capping;
+        // the cap then only ever lowers quality, never raises it.
+        if (req == D3DMULTISAMPLE_NONMASKABLE) req = D3DMULTISAMPLE_NONE;
         D3DMULTISAMPLE_TYPE cap = (D3DMULTISAMPLE_TYPE)g_cfg.eyeMsaa;  // 0 = NONE, 2/4/8/16 samples
         D3DMULTISAMPLE_TYPE use = (cap == D3DMULTISAMPLE_NONE) ? D3DMULTISAMPLE_NONE
                                   : (req == D3DMULTISAMPLE_NONE ? D3DMULTISAMPLE_NONE : (req < cap ? req : cap));
@@ -3334,10 +3338,18 @@ static void UpdateAdaptiveResolution(float frameMs, float budgetMs) {
     const float kStep = 0.05f;        // 5% resolution per step
     const float underFrac = 0.85f;    // "comfortably under budget" threshold
 
-    if (frameMs > budgetMs) {
+    // The present-to-present frame time (frameMs) includes XR frame-pacing idle (xrWaitFrame, ProfFrame's
+    // PROF_WAITFRAME): when the GPU isn't the bottleneck the compositor keeps pacing to the budget, so
+    // frameMs stays near budgetMs and never drops below the 85% line. Recovering on that signal would
+    // therefore leave the resolution stuck low. Base recovery on the actual render/GPU work instead,
+    // i.e. total frame time minus the pacing idle.
+    float renderMs = frameMs - (float)(s_prof.frame[PROF_WAITFRAME] * 1000.0);
+    if (renderMs < 0.0f) renderMs = 0.0f;
+
+    if (frameMs > budgetMs) {          // paced over budget = GPU-bound: step down
         s_adaptOver++;
         s_adaptUnder = 0;
-    } else if (frameMs < budgetMs * underFrac) {
+    } else if (renderMs < budgetMs * underFrac) {  // real render headroom: step back up
         s_adaptUnder++;
         s_adaptOver = 0;
     } else {
@@ -3363,8 +3375,6 @@ static void UpdateAdaptiveResolution(float frameMs, float budgetMs) {
     int bw = (int)(rw * scale) & ~1;
     int bh = (int)(rh * scale) & ~1;
 
-    s_adaptiveScale = scale;
-    g_cfg.resolutionScale = scale;
     // Take the swap chain's current present params so format/window/fullscreen/interval are preserved,
     // then only the size and MSAA are touched. A Reset reloads D3DPOOL_DEFAULT resources; the mod
     // releases/rebuilds those around Resets (DeviceWrap::Reset), and the XR host reacquires the shared
@@ -3376,9 +3386,20 @@ static void UpdateAdaptiveResolution(float frameMs, float budgetMs) {
             gpp.BackBufferWidth = bw;
             gpp.BackBufferHeight = bh;
             AdjustPresentParams(&gpp);  // re-applies EyeMsaa (if enabled) to the new target
-            Log("d3d9: adaptive resolution -> %.2f (eye %ux%u), frame %.1fms / budget %.1fms",
-                scale, bw, bh, frameMs, budgetMs);
-            s_wrap->Reset(&gpp);  // routes through DeviceWrap::Reset (cleanup + realloc)
+            // Commit the scale ONLY after the Reset actually succeeds. If it fails, leaving the controller
+            // state untouched means the next sustained window retries the same step instead of getting stuck
+            // on a scale that was never realized (which would also leave g_cfg.resolutionScale out of sync
+            // with the real back-buffer size).
+            HRESULT hr = s_wrap->Reset(&gpp);  // routes through DeviceWrap::Reset (cleanup + realloc)
+            if (SUCCEEDED(hr)) {
+                s_adaptiveScale = scale;
+                g_cfg.resolutionScale = scale;
+                Log("d3d9: adaptive resolution -> %.2f (eye %ux%u), frame %.1fms / budget %.1fms",
+                    scale, bw, bh, frameMs, budgetMs);
+            } else {
+                Log("d3d9: adaptive resolution step to %.2f (eye %ux%u) failed: Reset -> 0x%08lx (will retry)",
+                    scale, bw, bh, hr);
+            }
         }
         sc->Release();
     }
