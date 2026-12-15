@@ -32,6 +32,9 @@ struct Config {
     float levelPitch = 0.0f;       // 0..1: how much of the car's pitch to remove (1 = always look at the horizon)
     char  resolution[32] = "auto"; // "auto" = headset per-eye size, "game" = in-game setting, or "WIDTHxHEIGHT"
     float resolutionScale = 1.0f;  // multiplies the "auto" resolution
+    int   eyeMsaa = -1;            // cap MSAA on the eye/render target: -1 inherit, 0 off, 2/4/8/16 = max samples
+    bool  adaptiveResolution = false; // hold the headset's refresh rate by auto-lowering ResolutionScale when over budget (experimental)
+    float adaptiveMinScale = 0.6f; // lowest ResolutionScale adaptive resolution may drop to
     float fovScale = 1.0f;         // >1 renders a slightly wider FOV than the HMD (more reprojection margin)
     float nearZ = 0.05f;           // player view near clip plane (m; the game's is 0.5), so the cockpit isn't cut off; 0 = the game's own
     float depthSplit = 1.0f;       // seated: the player car gets NearZ, the world WorldNearZ, in separate parts of the depth buffer (0/1, live)
