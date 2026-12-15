@@ -3100,6 +3100,9 @@ public:
         ResetMirrorRegistrations();
         ReleaseDeviceResources(false);
         AdjustPresentParams(pp);
+        // Codex P1: D3D9 rejects Reset while any back-buffer surface reference is outstanding, so release
+        // our retained surface before the call; it is re-acquired below on success.
+        if (s_bbSurface) { s_bbSurface->Release(); s_bbSurface = nullptr; }
         HRESULT hr = real->Reset(pp);
         Log("d3d9: Reset -> 0x%08lx", hr);
         if (SUCCEEDED(hr)) {
