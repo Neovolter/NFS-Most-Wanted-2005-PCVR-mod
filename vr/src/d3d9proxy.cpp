@@ -2836,14 +2836,19 @@ static void AdjustPresentParams(D3DPRESENT_PARAMETERS* pp) {
         // Verify the chosen count; if unsupported, step down to a supported one, else keep the game's
         // original (which it already validated). s_d3d/s_adapter/s_devType are captured in hkCreateDevice.
         if (use != D3DMULTISAMPLE_NONE && s_d3d) {
+            // Codex P2: D3D9 requires the MSAA count to be valid for BOTH the back buffer and the auto
+            // depth-stencil format; otherwise CreateDeviceEx/Reset fails creating the paired depth surface.
             DWORD q = 0;
-            if (FAILED(s_d3d->CheckDeviceMultiSampleType(s_adapter, s_devType, pp->BackBufferFormat, pp->Windowed, use, &q))) {
+            auto msaaOk = [&](D3DMULTISAMPLE_TYPE t) {
+                if (FAILED(s_d3d->CheckDeviceMultiSampleType(s_adapter, s_devType, pp->BackBufferFormat, pp->Windowed, t, &q))) return false;
+                if (pp->EnableAutoDepthStencil &&
+                    FAILED(s_d3d->CheckDeviceMultiSampleType(s_adapter, s_devType, pp->AutoDepthStencilFormat, pp->Windowed, t, &q))) return false;
+                return true;
+            };
+            if (!msaaOk(use)) {
                 D3DMULTISAMPLE_TYPE resolved = use;
                 for (int lvl = ((int)use >> 1); lvl >= 2; lvl >>= 1) {
-                    if (SUCCEEDED(s_d3d->CheckDeviceMultiSampleType(s_adapter, s_devType, pp->BackBufferFormat, pp->Windowed, (D3DMULTISAMPLE_TYPE)lvl, &q))) {
-                        resolved = (D3DMULTISAMPLE_TYPE)lvl;
-                        break;
-                    }
+                    if (msaaOk((D3DMULTISAMPLE_TYPE)lvl)) { resolved = (D3DMULTISAMPLE_TYPE)lvl; break; }
                 }
                 use = (resolved == use) ? req : resolved;  // nothing lower supported -> keep game's original
             }
