@@ -122,6 +122,11 @@ static bool s_inAdaptiveReset = false;
 // shrinks the real back buffer without telling the game, so the game keeps emitting viewports/scissor in this
 // space. Every adaptive step is a uniform scale of this baseline, so they can be remapped to the live buffer.
 static UINT s_gameBBW = 0, s_gameBBH = 0;
+// [VR] EyeMsaa cap validation (Codex P2): the IDirect3D9 + adapter/type are captured at device
+// creation so AdjustPresentParams can verify the chosen MSAA count is actually supported.
+static IDirect3D9* s_d3d = nullptr;
+static UINT s_adapter = 0;
+static D3DDEVTYPE s_devType = D3DDEVTYPE_HAL;
 static void UpdateAdaptiveResolution(float frameMs, float budgetMs);  // defined after DeviceWrap
 // What the game asks for, for the log: minification filters set, by value (none, point, linear,
 // anisotropic, other), and how many we turned anisotropic.
@@ -2825,6 +2830,23 @@ static void AdjustPresentParams(D3DPRESENT_PARAMETERS* pp) {
         D3DMULTISAMPLE_TYPE cap = (D3DMULTISAMPLE_TYPE)g_cfg.eyeMsaa;  // 0 = NONE, 2/4/8/16 samples
         D3DMULTISAMPLE_TYPE use = (cap == D3DMULTISAMPLE_NONE) ? D3DMULTISAMPLE_NONE
                                   : (req == D3DMULTISAMPLE_NONE ? D3DMULTISAMPLE_NONE : (req < cap ? req : cap));
+        // Codex P2: MSAA support is per-level, not monotonic - a device may support the game's
+        // requested count yet not the lower cap we picked, so a bare cap can fail CreateDeviceEx/Reset.
+        // Verify the chosen count; if unsupported, step down to a supported one, else keep the game's
+        // original (which it already validated). s_d3d/s_adapter/s_devType are captured in hkCreateDevice.
+        if (use != D3DMULTISAMPLE_NONE && s_d3d) {
+            DWORD q = 0;
+            if (FAILED(s_d3d->CheckDeviceMultiSampleType(s_adapter, s_devType, pp->BackBufferFormat, pp->Windowed, use, &q))) {
+                D3DMULTISAMPLE_TYPE resolved = use;
+                for (int lvl = ((int)use >> 1); lvl >= 2; lvl >>= 1) {
+                    if (SUCCEEDED(s_d3d->CheckDeviceMultiSampleType(s_adapter, s_devType, pp->BackBufferFormat, pp->Windowed, (D3DMULTISAMPLE_TYPE)lvl, &q))) {
+                        resolved = (D3DMULTISAMPLE_TYPE)lvl;
+                        break;
+                    }
+                }
+                use = (resolved == use) ? req : resolved;  // nothing lower supported -> keep game's original
+            }
+        }
         if (use != pp->MultiSampleType) {
             static bool logged;
             if (!logged) {
@@ -3473,6 +3495,7 @@ static void UpdateAdaptiveResolution(float frameMs, float budgetMs) {
 
 static HRESULT WINAPI hkCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                                      D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
+    s_d3d = d3d; s_adapter = adapter; s_devType = type;  // capture for EyeMsaa cap validation (Codex P2)
     IDirect3D9Ex* ex = (IDirect3D9Ex*)d3d;
     AdjustPresentParams(pp);
     D3DDISPLAYMODEEX mode = {sizeof(mode)};
@@ -3494,6 +3517,9 @@ static HRESULT WINAPI hkCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE t
     D3D_EnsureXr();
     D3D_WarmUp();
     FitWindow(pp->hDeviceWindow ? pp->hDeviceWindow : focus, pp->BackBufferWidth, pp->BackBufferHeight);
+    // Seed the game back-buffer baseline from the initial device creation so adaptive-resolution
+    // remapping has a valid reference even if the game never issues a Reset (Codex P2 finding).
+    if (!s_inAdaptiveReset) { s_gameBBW = pp->BackBufferWidth; s_gameBBH = pp->BackBufferHeight; }
     return hr;
 }
 
