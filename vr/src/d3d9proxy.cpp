@@ -3119,7 +3119,7 @@ public:
             // game is rendering to the back buffer (Codex P2: a shadow-map or other off-screen RT of a
             // different size must not be scaled by the adaptive step).
             IDirect3DSurface9* bb = nullptr;
-            if (SUCCEEDED(real->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+            if (SUCCEEDED(real->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
                 if (s_bbSurface) s_bbSurface->Release();
                 s_bbSurface = bb;  // GetBackBuffer AddRef's; we own this reference
             }
@@ -3565,7 +3565,7 @@ static HRESULT WINAPI hkCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE t
     if (!s_inAdaptiveReset) { s_gameBBW = pp->BackBufferWidth; s_gameBBH = pp->BackBufferHeight; }
     // Capture the back-buffer surface so the viewport/scissor remap can tell it apart from other RTs.
     IDirect3DSurface9* bb = nullptr;
-    if (SUCCEEDED(dev->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+    if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
         if (s_bbSurface) s_bbSurface->Release();
         s_bbSurface = bb;
     }
