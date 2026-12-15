@@ -3430,6 +3430,11 @@ static void UpdateAdaptiveResolution(float frameMs, float budgetMs) {
     float renderMs = frameMs - (float)(s_prof.frame[PROF_WAITFRAME] * 1000.0);
     if (renderMs < 0.0f) renderMs = 0.0f;
 
+    // KNOWN LIMITATION (Codex P2, deferred): the step-down below keys off frameMs>budget, i.e. ANY
+    // over-budget frame including CPU/scheduling stalls, not only GPU-bound misses; lowering pixel count
+    // does not help those. A correct fix needs a D3D9 GPU-busy signal (e.g. D3DQUERYTYPE_TIMESTAMP
+    // disjoint queries around the frame) before stepping down. Deferred: feature is experimental/opt-in,
+    // and the recovery path above already keys off render work (renderMs), limiting the downside.
     if (frameMs > budgetMs) {          // paced over budget = GPU-bound: step down
         s_adaptOver++;
         s_adaptUnder = 0;
