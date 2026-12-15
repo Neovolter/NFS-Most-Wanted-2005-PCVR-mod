@@ -1,6 +1,4 @@
 # Testing brief — VR perf features (EyeMsaa + AdaptiveResolution)
-
-**Code under test:** the current working tree on branch `arena/0ef3b5f1-nfs-most-wanted-2005-pcvr-mod`.
 The two features are already implemented and **default-off** (shipped behaviour unchanged):
 - `[VR] EyeMsaa` — caps MSAA on the eye/render target (`-1` inherit, `0` off, `2/4/8/16`). Applied at device (re)creation only; never adds MSAA.
 - `[VR] AdaptiveResolution` — experimental; when the per-eye frame stays over the headset's frame budget, lowers `ResolutionScale` toward `AdaptiveMinScale`, recovers when headroom returns. Only acts with `Resolution=auto`.
@@ -10,25 +8,22 @@ The two features are already implemented and **default-off** (shipped behaviour 
 ---
 
 ## 1. Environment (Windows 11 Pro 26H2)
-
-- Visual Studio 2022 **Build Tools** (MSVC) + Windows SDK. `vr/build.cmd` auto-detects `vcvars32/64.bat`.
+if you need install something you need then install it only into N:\SOFT\PCVR testing\
+- Visual Studio community 2026 **Build Tools** (MSVC) is in C:\Program Files\Microsoft Visual Studio + Windows SDK. `vr/build.cmd` auto-detects `vcvars32/64.bat`.
 - Needle: git, 7-Zip/PowerShell.
-- Game: **NFS Most Wanted 2005, speed.exe v1.3** (the mod hard-requires v1.3).
-- **SunSet** shader mod installed — this is the heavy-shader workload the features are meant to help with; install it so the perf path is actually exercised.
-- [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) (`dinput8.dll`) for loading the mod.
+- Game: **NFS Most Wanted 2005, speed.exe v1.3** (the mod hard-requires v1.3) is in N:\GAME\Need For Speed Most Wanted Black Edition\ .
+- [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) (`dinput8.dll`) for loading the mod is already installed.
 - If the OS blocks the old game (admin / fullscreen-optimization quirks), run speed.exe as admin and set compatibility if needed — this is base setup, independent of the new code.
 
 ## 2. Curated toolchain (headless, no physical headset)
 
 From the suggested list, the ones that actually fit Windows 11 26H2 and this task:
 
-1. **elliotttate/OpenXR-Simulator** — *primary, required.* Registers as the active OpenXR runtime so the mod's 64-bit bridge (`nfsmw_vr_host.exe`) connects to a **simulated HMD**. This is what makes the whole VR path (and therefore `AdaptiveResolution`, which needs a headset frame budget from `Xr_DisplayHz()`) runnable without hardware. Configure it to report a realistic HMD: e.g. **90 Hz** refresh and **per-eye ≈ 1832×1920** (its `Xr_RecommendedSize`). Set the refresh higher (120/144 Hz) to tighten the budget and make `AdaptiveResolution` trigger faster.
-2. **sachink1729/NFSMW-RL-Autodrive** — *required for load.* An autopilot that drives the car. Use it to (a) keep the scene rendering continuously, (b) keep SunSet's heavy shaders active, and (c) run long unattended sessions so the sustained-overrun counter (≈0.5 s) can step resolution down and later recover.
+1. **elliotttate/OpenXR-Simulator** (is in N:\SOFT\OpenXR-Simulator-v1.7.1) — *primary, required.* Registers as the active OpenXR runtime so the mod's 64-bit bridge (`nfsmw_vr_host.exe`) connects to a **simulated HMD**. This is what makes the whole VR path (and therefore `AdaptiveResolution`, which needs a headset frame budget from `Xr_DisplayHz()`) runnable without hardware. Configure it to report a realistic HMD: e.g. **90 Hz** refresh and **per-eye ≈ 1832×1920** (its `Xr_RecommendedSize`). Set the refresh higher (120/144 Hz) to tighten the budget and make `AdaptiveResolution` trigger faster.
+2. **sachink1729/NFSMW-RL-Autodrive** (is in "N:\SOFT\PCVR testing\nfsmw-playtest")  — *required for load.* An autopilot that drives the car. Use it to (a) keep the scene rendering continuously, (b) keep SunSet's heavy shaders active, and (c) run long unattended sessions so the sustained-overrun counter (≈0.5 s) can step resolution down and later recover.
 3. **s-b-repo/nfsmw-2005-sdk** and **s-b-repo/nfsmw-2005-re** — *optional, deep-debug only.* Use if `AdaptiveResolution` shows aspect/projection distortion: they let you inspect how the game reads resolution and sets its viewport/projection, to confirm the downscale stays aspect-correct.
 4. **ox-runtime/ox** — *optional runtime alternative* to OpenXR-Simulator (only one active runtime at a time; the OpenXR loader picks it via the registry). Try only if the simulator misbehaves.
-5. **FlexW/puppetxr** — *optional.* Could script headset pose/refresh changes; not needed since the simulator already covers refresh/resolution.
-
-Do **not** need a real headset or manual play.
+5. **FlexW/puppetxr** — (is in N:\SOFT\PuppetXR-v0.2.0\puppetxr-0.2.0-windows-x64) *optional.* Could script headset pose/refresh changes; not needed since the simulator already covers refresh/resolution.
 
 ## 3. Build
 
@@ -44,9 +39,7 @@ If it fails, capture the full cl/link output — first thing to fix before any t
 
 ## 4. Deploy
 
-Two install modes (README §Install):
-- **ASI Loader (preferred):** copy `bin\d3d9.dll` → rename to **`nfsmw_vr.asi`**; place it and `nfsmw_vr.ini` in the game's `scripts\` folder. Place `bin\nfsmw_vr_host.exe` and `bin\nfsmw_crashdump.exe` **next to `speed.exe`** (the mod `CreateProcess`-launches the host from the game dir). Put `dinput8.dll` (Ultimate ASI Loader) next to `speed.exe`.
-- **No loader:** rename `bin\d3d9.dll` → `d3d9.dll` and drop it + `nfsmw_vr.ini` next to `speed.exe`.
+Two install modes (README §Install).
 
 Use the **repo's `nfsmw_vr.ini`** (already documents the new keys, all off by default).
 
