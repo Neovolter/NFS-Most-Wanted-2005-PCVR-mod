@@ -114,6 +114,19 @@ static int s_anisoLevel = 0;                     // 0 off, else the maximum anis
 // so it triggers only after a sustained miss and recovers gradually, and never below AdaptiveMinScale.
 static float s_adaptiveScale = -1.0f;            // -1 = not yet synced with g_cfg.resolutionScale
 static int s_adaptOver = 0, s_adaptUnder = 0;
+// Driven around UpdateAdaptiveResolution's call to DeviceWrap::Reset so the reset handler can tell a
+// game-initiated reset (which re-syncs the game's cached render size) from our out-of-band adaptive
+// step (which must NOT overwrite the baseline size the game still thinks it has).
+static bool s_inAdaptiveReset = false;
+// The back-buffer size the game believes it has: the size it set up at its own (last) reset. AdaptiveResolution
+// shrinks the real back buffer without telling the game, so the game keeps emitting viewports/scissor in this
+// space. Every adaptive step is a uniform scale of this baseline, so they can be remapped to the live buffer.
+static UINT s_gameBBW = 0, s_gameBBH = 0;
+// [VR] EyeMsaa cap validation (Codex P2): the IDirect3D9 + adapter/type are captured at device
+// creation so AdjustPresentParams can verify the chosen MSAA count is actually supported.
+static IDirect3D9* s_d3d = nullptr;
+static UINT s_adapter = 0;
+static D3DDEVTYPE s_devType = D3DDEVTYPE_HAL;
 static void UpdateAdaptiveResolution(float frameMs, float budgetMs);  // defined after DeviceWrap
 // What the game asks for, for the log: minification filters set, by value (none, point, linear,
 // anisotropic, other), and how many we turned anisotropic.
@@ -2459,14 +2472,16 @@ static void TallySurface(IDirect3DSurface9* surf, bool depth) {
 // "game", is everything the frame spent outside the measured slots - the game's own update and
 // render, its streaming and the work around the eye passes - which is where the spikes without a
 // matching phase live, so it is tracked with a maximum of its own.
-static void ProfFrame() {
+// Present() captures the stereo flag BEFORE OnPresent() -> Game_EndOfFrame() clears it and passes it in,
+// so the whole stereo/hz budget block (adaptive resolution + perf summary) stays reachable.
+static void ProfFrame(bool stereo) {
     double now = D3D_ProfNow();
     if (s_prof.last > 0) {
         double frame = now - s_prof.last;
         s_prof.frames++;
         // Count only stereo frames. A 0.5 ms tolerance separates scheduler jitter from budget overruns.
         float hz = Xr_DisplayHz();
-        if (Game_StereoThisFrame() && hz >= 30 && hz <= 500) {
+        if (stereo && hz >= 30 && hz <= 500) {
             double budget = 1.0 / hz;
             s_prof.budgetFrames++;
             s_prof.budgetSpan += frame;
@@ -2805,19 +2820,46 @@ static void AdjustPresentParams(D3DPRESENT_PARAMETERS* pp) {
     // sample count, so StretchRect between them stays valid. We only ever cap to a smaller or equal
     // count than the game asked for (both are supported for the format), so no device query is needed.
     if (g_cfg.eyeMsaa >= 0) {
+        bool wasNonMaskable = (pp->MultiSampleType == D3DMULTISAMPLE_NONMASKABLE);
         D3DMULTISAMPLE_TYPE req = pp->MultiSampleType;
         // D3DMULTISAMPLE_NONMASKABLE is enum 1 (not a concrete sample count the driver may have chosen
         // arbitrarily). It provides no usable antialiasing to preserve, so treat it as no-AA for capping;
-        // the cap then only ever lowers quality, never raises it.
-        if (req == D3DMULTISAMPLE_NONMASKABLE) req = D3DMULTISAMPLE_NONE;
+        // the cap then only ever lowers quality, never raises it. This is what makes EyeMsaa safe on
+        // devices that report NONMASKABLE (requesting a concrete type from them would fail the Reset).
+        if (wasNonMaskable) req = D3DMULTISAMPLE_NONE;
         D3DMULTISAMPLE_TYPE cap = (D3DMULTISAMPLE_TYPE)g_cfg.eyeMsaa;  // 0 = NONE, 2/4/8/16 samples
         D3DMULTISAMPLE_TYPE use = (cap == D3DMULTISAMPLE_NONE) ? D3DMULTISAMPLE_NONE
                                   : (req == D3DMULTISAMPLE_NONE ? D3DMULTISAMPLE_NONE : (req < cap ? req : cap));
+        // Codex P2: MSAA support is per-level, not monotonic - a device may support the game's
+        // requested count yet not the lower cap we picked, so a bare cap can fail CreateDeviceEx/Reset.
+        // Verify the chosen count; if unsupported, step down to a supported one, else keep the game's
+        // original (which it already validated). s_d3d/s_adapter/s_devType are captured in hkCreateDevice.
+        if (use != D3DMULTISAMPLE_NONE && s_d3d) {
+            DWORD q = 0;
+            if (FAILED(s_d3d->CheckDeviceMultiSampleType(s_adapter, s_devType, pp->BackBufferFormat, pp->Windowed, use, &q))) {
+                D3DMULTISAMPLE_TYPE resolved = use;
+                for (int lvl = ((int)use >> 1); lvl >= 2; lvl >>= 1) {
+                    if (SUCCEEDED(s_d3d->CheckDeviceMultiSampleType(s_adapter, s_devType, pp->BackBufferFormat, pp->Windowed, (D3DMULTISAMPLE_TYPE)lvl, &q))) {
+                        resolved = (D3DMULTISAMPLE_TYPE)lvl;
+                        break;
+                    }
+                }
+                use = (resolved == use) ? req : resolved;  // nothing lower supported -> keep game's original
+            }
+        }
         if (use != pp->MultiSampleType) {
             static bool logged;
             if (!logged) {
                 logged = true;
-                Log("d3d9: eye/render-target MSAA capped to %d samples ([VR] EyeMsaa)", (int)use);
+                if (wasNonMaskable)
+                    // The device exposes no maskable MSAA (it reports NONMASKABLE), so any EyeMsaa > 0 is a
+                    // no-op here: 2/4/8 all resolve to 0 samples. Kept safe rather than risking a Reset failure.
+                    Log("d3d9: [VR] EyeMsaa=%d requested, but the device reports NONMASKABLE MSAA (no concrete "
+                        "sample count) - render-target MSAA stays OFF (a no-op on this title; 2/4/8 resolve to 0)",
+                        (int)g_cfg.eyeMsaa);
+                else
+                    Log("d3d9: eye/render-target MSAA capped to %d samples ([VR] EyeMsaa, requested %d)",
+                        (int)use, (int)g_cfg.eyeMsaa);
             }
         }
         pp->MultiSampleType = use;
@@ -3056,8 +3098,47 @@ public:
         if (SUCCEEDED(hr)) {
             D3D_WarmUp();   // the eye targets (and with them the dashboard's) were released above
             FitWindow(pp->hDeviceWindow ? pp->hDeviceWindow : s_wnd, pp->BackBufferWidth, pp->BackBufferHeight);
+            // A game-initiated reset (alt-tab, settings change) re-syncs the game's cached render size to
+            // the real back buffer, so its viewports are once again expressed in live back-buffer space.
+            // Our adaptive step sets s_inAdaptiveReset, so it does NOT overwrite this baseline.
+            if (!s_inAdaptiveReset) {
+                s_gameBBW = pp->BackBufferWidth;
+                s_gameBBH = pp->BackBufferHeight;
+            }
         }
         return hr;
+    }
+
+    // [VR] AdaptiveResolution shrinks the real back buffer via a Reset the game never asked for. The game
+    // keeps rendering with the viewports/scissor it derived from its cached (pre-resize) size, so after a
+    // step they no longer line up with the smaller buffer and the eye image comes out tiled/offset/black.
+    // A full-frame rectangle still expressed in that old (larger) space is remapped to the live back buffer;
+    // smaller or already-correct rects (UI, shadow maps, the mod's own targets) are left untouched.
+    template<class T>
+    static void RemapRectToCurrentBB(T& x, T& y, T& w, T& h) {
+        if (!s_gameBBW || !s_bbW || s_bbW == s_gameBBW) return;   // no adaptive resize in effect
+        if ((float)(x + w) < s_gameBBW * 0.9f || (float)(y + h) < s_gameBBH * 0.9f) return;  // not a stale full-frame rect
+        float fx = (float)s_bbW / s_gameBBW, fy = (float)s_bbH / s_gameBBH;   // uniform scale, aspect preserved
+        x = (T)((float)x * fx);
+        y = (T)((float)y * fy);
+        w = (T)((float)w * fx);
+        h = (T)((float)h * fy);
+    }
+
+    HRESULT STDMETHODCALLTYPE SetViewport(CONST D3DVIEWPORT9* vp) override {
+        D3DVIEWPORT9 r = *vp;
+        RemapRectToCurrentBB(r.X, r.Y, r.Width, r.Height);
+        return real->SetViewport(&r);
+    }
+
+    HRESULT STDMETHODCALLTYPE SetScissorRect(CONST RECT* rect) override {
+        if (!rect) return real->SetScissorRect(rect);
+        RECT r = *rect;
+        LONG w = r.right - r.left, h = r.bottom - r.top;
+        RemapRectToCurrentBB(r.left, r.top, w, h);
+        r.right = r.left + w;
+        r.bottom = r.top + h;
+        return real->SetScissorRect(&r);
     }
 
     // The HUD layer's alpha is its coverage in the headset. The game's masked HUD images (nitro
@@ -3196,11 +3277,14 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE Present(CONST RECT* src, CONST RECT* dst, HWND wnd, CONST RGNDATA* dirty) override {
+        // Capture the per-eye stereo flag here: OnPresent() -> Game_EndOfFrame() clears it before the
+        // game's own Present runs, so reading it later (in ProfFrame) would always be false.
+        bool stereo = Game_StereoThisFrame();
         OnPresent();
         double tp = D3D_ProfNow();
         HRESULT hr = real->Present(src, dst, wnd, dirty);
         D3D_ProfAdd(PROF_PRESENT, D3D_ProfNow() - tp);
-        ProfFrame();
+        ProfFrame(stereo);
         s_updateStart = D3D_ProfNow();
         return hr;
     }
@@ -3346,6 +3430,11 @@ static void UpdateAdaptiveResolution(float frameMs, float budgetMs) {
     float renderMs = frameMs - (float)(s_prof.frame[PROF_WAITFRAME] * 1000.0);
     if (renderMs < 0.0f) renderMs = 0.0f;
 
+    // KNOWN LIMITATION (Codex P2, deferred): the step-down below keys off frameMs>budget, i.e. ANY
+    // over-budget frame including CPU/scheduling stalls, not only GPU-bound misses; lowering pixel count
+    // does not help those. A correct fix needs a D3D9 GPU-busy signal (e.g. D3DQUERYTYPE_TIMESTAMP
+    // disjoint queries around the frame) before stepping down. Deferred: feature is experimental/opt-in,
+    // and the recovery path above already keys off render work (renderMs), limiting the downside.
     if (frameMs > budgetMs) {          // paced over budget = GPU-bound: step down
         s_adaptOver++;
         s_adaptUnder = 0;
@@ -3390,7 +3479,11 @@ static void UpdateAdaptiveResolution(float frameMs, float budgetMs) {
             // state untouched means the next sustained window retries the same step instead of getting stuck
             // on a scale that was never realized (which would also leave g_cfg.resolutionScale out of sync
             // with the real back-buffer size).
+            // s_inAdaptiveReset tells DeviceWrap::Reset this is our out-of-band step, so it must NOT treat
+            // the new (smaller) size as the game's baseline - the game still believes it has s_gameBBW/H.
+            s_inAdaptiveReset = true;
             HRESULT hr = s_wrap->Reset(&gpp);  // routes through DeviceWrap::Reset (cleanup + realloc)
+            s_inAdaptiveReset = false;
             if (SUCCEEDED(hr)) {
                 s_adaptiveScale = scale;
                 g_cfg.resolutionScale = scale;
@@ -3407,6 +3500,7 @@ static void UpdateAdaptiveResolution(float frameMs, float budgetMs) {
 
 static HRESULT WINAPI hkCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                                      D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
+    s_d3d = d3d; s_adapter = adapter; s_devType = type;  // capture for EyeMsaa cap validation (Codex P2)
     IDirect3D9Ex* ex = (IDirect3D9Ex*)d3d;
     AdjustPresentParams(pp);
     D3DDISPLAYMODEEX mode = {sizeof(mode)};
@@ -3428,6 +3522,9 @@ static HRESULT WINAPI hkCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE t
     D3D_EnsureXr();
     D3D_WarmUp();
     FitWindow(pp->hDeviceWindow ? pp->hDeviceWindow : focus, pp->BackBufferWidth, pp->BackBufferHeight);
+    // Seed the game back-buffer baseline from the initial device creation so adaptive-resolution
+    // remapping has a valid reference even if the game never issues a Reset (Codex P2 finding).
+    if (!s_inAdaptiveReset) { s_gameBBW = pp->BackBufferWidth; s_gameBBH = pp->BackBufferHeight; }
     return hr;
 }
 
