@@ -70,6 +70,7 @@ static CreateDevice_t oCreateDevice;
 // Device state
 // ---------------------------------------------------------------------------
 static IDirect3DDevice9Ex* s_dev;
+static class DeviceWrap* s_wrap = nullptr;  // the proxy device the game holds (for safe Resets)
 static bool s_xr;
 static bool s_active;                     // this copy runs the mod (see DllMain)
 static IDirect3DTexture9* s_eyeTex[3];    // left, right, HUD (shared with D3D11)
@@ -106,6 +107,14 @@ static DWORD s_gameMinFilter[16];                // the game's D3DSAMP_MINFILTER
 static bool s_stageDepth[16];                    // a depth texture is bound to the stage
 static DWORD s_setMinFilter[16];                 // what we passed on
 static int s_anisoLevel = 0;                     // 0 off, else the maximum anisotropy (2..16)
+
+// Adaptive resolution (experimental): hold the headset's refresh rate by lowering ResolutionScale
+// when the frame budget is sustained-overrun, and raise it back when there is headroom. Default off;
+// only acts with Resolution=auto. Changing the render resolution needs a device Reset (a brief hitch),
+// so it triggers only after a sustained miss and recovers gradually, and never below AdaptiveMinScale.
+static float s_adaptiveScale = -1.0f;            // -1 = not yet synced with g_cfg.resolutionScale
+static int s_adaptOver = 0, s_adaptUnder = 0;
+static void UpdateAdaptiveResolution(float frameMs, float budgetMs);  // defined after DeviceWrap
 // What the game asks for, for the log: minification filters set, by value (none, point, linear,
 // anisotropic, other), and how many we turned anisotropic.
 static unsigned s_minFilterAsked[5], s_minFilterTurned;
@@ -2465,6 +2474,9 @@ static void ProfFrame() {
             for (int i = 0; i < PROF_COUNT; i++) s_prof.budgetPhases[i] += s_prof.frame[i];
             if (frame > budget + 0.0005) s_prof.overBudget++;
             if (frame > budget * 1.5) s_prof.missedRefresh++;
+            // [VR] AdaptiveResolution: feed the measured full-frame time and the headset's budget to
+            // the controller; it lowers ResolutionScale (a device Reset) only on a sustained miss.
+            UpdateAdaptiveResolution((float)(frame * 1000.0), (float)(budget * 1000.0));
         }
         double known = 0;
         for (int i = 0; i < PROF_COUNT; i++) known += s_prof.frame[i];
@@ -2787,6 +2799,26 @@ static void AdjustPresentParams(D3DPRESENT_PARAMETERS* pp) {
         pp->FullScreen_RefreshRateInHz = 0;
     }
     if (g_cfg.disableVSync) pp->PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+    // [VR] EyeMsaa: cap the eye/render-target MSAA. The scene is rendered with this MSAA into the back
+    // buffer and copied into the eye textures, so lowering it (or turning it off) cuts the per-pixel
+    // cost of SunSet's heavy shaders in both eyes. The back buffer and the eye targets share the same
+    // sample count, so StretchRect between them stays valid. We only ever cap to a smaller or equal
+    // count than the game asked for (both are supported for the format), so no device query is needed.
+    if (g_cfg.eyeMsaa >= 0) {
+        D3DMULTISAMPLE_TYPE req = pp->MultiSampleType;
+        D3DMULTISAMPLE_TYPE cap = (D3DMULTISAMPLE_TYPE)g_cfg.eyeMsaa;  // 0 = NONE, 2/4/8/16 samples
+        D3DMULTISAMPLE_TYPE use = (cap == D3DMULTISAMPLE_NONE) ? D3DMULTISAMPLE_NONE
+                                  : (req == D3DMULTISAMPLE_NONE ? D3DMULTISAMPLE_NONE : (req < cap ? req : cap));
+        if (use != pp->MultiSampleType) {
+            static bool logged;
+            if (!logged) {
+                logged = true;
+                Log("d3d9: eye/render-target MSAA capped to %d samples ([VR] EyeMsaa)", (int)use);
+            }
+        }
+        pp->MultiSampleType = use;
+        pp->MultiSampleQuality = 0;  // quality is per-sample-count; 0 is always valid
+    }
     Log("d3d9: present params %ux%u fmt=%d windowed=%d msaa=%d interval=0x%x", pp->BackBufferWidth, pp->BackBufferHeight,
         pp->BackBufferFormat, pp->Windowed, pp->MultiSampleType, pp->PresentationInterval);
 }
@@ -3003,6 +3035,7 @@ public:
             ReleaseDeviceResources(true);
             real->Release();
             s_dev = nullptr;
+            s_wrap = nullptr;
             delete this;
         }
         return r;
@@ -3285,6 +3318,72 @@ static void FitWindow(HWND wnd, UINT w, UINT h) {
     Log("d3d9: window client %.0fx%.0f", cw, ch);
 }
 
+// [VR] AdaptiveResolution (experimental, opt-in). When the per-eye frame takes longer than the budget
+// (1 / refresh) for a sustained run, drop ResolutionScale toward AdaptiveMinScale so the scene (and
+// SunSet's heavy shaders) is rendered at fewer pixels; when frames come in comfortably under budget,
+// raise it back toward 1.0. Only meaningful with Resolution=auto (cfg.resolutionScale is the live
+// scale). A scale change needs a device Reset, so it only happens after a sustained miss (and recovers
+// gradually) and never below AdaptiveMinScale. With the feature off, this does nothing.
+static void UpdateAdaptiveResolution(float frameMs, float budgetMs) {
+    if (!s_dev || !s_wrap) return;
+    if (!g_cfg.adaptiveResolution || _stricmp(g_cfg.resolution, "auto") != 0) return;
+    if (s_adaptiveScale < 0.0f) s_adaptiveScale = g_cfg.resolutionScale;  // sync on first use
+
+    const int kSustain = 30;          // frames (~0.5s) of sustained overrun before stepping down
+    const int kHysteresis = 120;      // frames (~2s) of clear headroom before stepping up
+    const float kStep = 0.05f;        // 5% resolution per step
+    const float underFrac = 0.85f;    // "comfortably under budget" threshold
+
+    if (frameMs > budgetMs) {
+        s_adaptOver++;
+        s_adaptUnder = 0;
+    } else if (frameMs < budgetMs * underFrac) {
+        s_adaptUnder++;
+        s_adaptOver = 0;
+    } else {
+        s_adaptOver = 0;
+        s_adaptUnder = 0;
+    }
+
+    float scale = s_adaptiveScale;
+    if (s_adaptOver >= kSustain && scale > g_cfg.adaptiveMinScale) {
+        scale = std::max(g_cfg.adaptiveMinScale, scale - kStep);
+        s_adaptOver = 0;
+    } else if (s_adaptUnder >= kHysteresis && scale < 1.0f) {
+        scale = std::min(1.0f, scale + kStep);
+        s_adaptUnder = 0;
+    }
+    if (scale == s_adaptiveScale) return;
+
+    // New per-eye render size, computed exactly as hkGetResolution() does from the headset's
+    // recommended size and the scale. Both dimensions scale by the same factor, so the side-by-side
+    // aspect is preserved and the image stays correct, just at fewer pixels.
+    int rw = 0, rh = 0;
+    Xr_RecommendedSize(&rw, &rh);
+    int bw = (int)(rw * scale) & ~1;
+    int bh = (int)(rh * scale) & ~1;
+
+    s_adaptiveScale = scale;
+    g_cfg.resolutionScale = scale;
+    // Take the swap chain's current present params so format/window/fullscreen/interval are preserved,
+    // then only the size and MSAA are touched. A Reset reloads D3DPOOL_DEFAULT resources; the mod
+    // releases/rebuilds those around Resets (DeviceWrap::Reset), and the XR host reacquires the shared
+    // textures at the new size on the next eye capture.
+    IDirect3DSwapChain9* sc = nullptr;
+    if (SUCCEEDED(s_dev->GetSwapChain(0, &sc)) && sc) {
+        D3DPRESENT_PARAMETERS gpp = {};
+        if (SUCCEEDED(sc->GetPresentParameters(&gpp))) {
+            gpp.BackBufferWidth = bw;
+            gpp.BackBufferHeight = bh;
+            AdjustPresentParams(&gpp);  // re-applies EyeMsaa (if enabled) to the new target
+            Log("d3d9: adaptive resolution -> %.2f (eye %ux%u), frame %.1fms / budget %.1fms",
+                scale, bw, bh, frameMs, budgetMs);
+            s_wrap->Reset(&gpp);  // routes through DeviceWrap::Reset (cleanup + realloc)
+        }
+        sc->Release();
+    }
+}
+
 static HRESULT WINAPI hkCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                                      D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
     IDirect3D9Ex* ex = (IDirect3D9Ex*)d3d;
@@ -3304,6 +3403,7 @@ static HRESULT WINAPI hkCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE t
 
     s_dev = dev;
     *out = new DeviceWrap(dev);
+    s_wrap = (DeviceWrap*)*out;
     D3D_EnsureXr();
     D3D_WarmUp();
     FitWindow(pp->hDeviceWindow ? pp->hDeviceWindow : focus, pp->BackBufferWidth, pp->BackBufferHeight);
