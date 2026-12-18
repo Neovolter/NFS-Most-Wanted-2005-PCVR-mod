@@ -1,1 +1,3 @@
 dist/
+qa/out/
+__pycache__/
