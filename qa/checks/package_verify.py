@@ -8,6 +8,11 @@ Verifies the build outputs in vr/bin:
   * nfsmw_crashdump.exe - PE32 (machine 0x14C), size floor, SHA-256
   * nfsmw_vr.pdb / nfsmw_crashdump.pdb - present
 
+SHA-256 identifies outputs WITHIN one workspace only: builds embed absolute
+PDB paths, so the same commit built from two different worktree paths yields
+different hashes (verified in PR9 local runs). Never gate on cross-workspace
+hash equality.
+
 Exit code 0 = all outputs valid, 1 = failure.
 Writes <out>/package_verify.json and prints one line per output.
 """

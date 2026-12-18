@@ -52,6 +52,11 @@ per run (the single-issue update model prevents issue spam).
 | Phase 1 → Phase 2 | N consecutive green CI runs on the real runner (suggest: 5), plus one deliberately-failed run proving the FAIL path reports correctly |
 | Phase 2 → Phase 3 | Phase 2 reporting in use for a full tester cycle with zero manual report collection; then a **separate** Phase 3 proposal for in-game automation (game launch, VR) — explicit new approval required |
 
+Binary SHA-256 in `summary.json`/`package_verify.json` is **workspace-scoped**
+(embedded absolute PDB paths make builds differ across worktree paths —
+observed in PR9 local runs). Any later phase must compare hashes only within
+one workspace/run, never across checkouts.
+
 ## Explicit non-goals
 
 - No OmO Desktop integration; no changes to the tester's OpenCode /

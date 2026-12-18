@@ -15,6 +15,7 @@ Writes <out>/source_integrity.json and prints one line per check.
 import argparse
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -143,13 +144,60 @@ def main() -> int:
     add("cpp-balance", not unbalanced,
         "all balanced" if not unbalanced else "; ".join(unbalanced))
 
-    # 3. LF-only endings (CRLF anywhere in text files is a regression)
-    crlf = []
-    for rel, p in files:
-        if b"\r\n" in p.read_bytes():
-            crlf.append(rel)
-    add("lf-only-endings", not crlf,
-        f"{len(files)} text files LF-only" if not crlf else "CRLF in: " + ", ".join(crlf))
+    # 3. LF-only endings - checked on INDEX content (committed/staged), not disk
+    # bytes: a runner's core.autocrlf=true smudges the worktree to CRLF without
+    # touching the index (PR9 Run 1 false-positived all 74 disk files; the blobs
+    # were clean). Index EOL is the config-independent ground truth; untracked
+    # files (no index entry yet) fall back to disk bytes.
+    index_bad, smudged, untracked_bad = [], [], []
+    tracked_paths = set()
+    index_available = True
+    try:
+        r = subprocess.run(["git", "ls-files", "--eol", "-z", "--", *SCAN_DIRS],
+                           cwd=root, capture_output=True, timeout=30)
+        if r.returncode != 0:
+            raise OSError("git ls-files --eol failed")
+        for entry in filter(None, r.stdout.decode("utf-8", "replace").split("\0")):
+            meta, _, path = entry.partition("\t")
+            fields = meta.split()
+            if not path or path.startswith("qa/out/"):
+                continue
+            if Path(path).suffix.lower() not in TEXT_EXT:
+                continue
+            tracked_paths.add(path)
+            i_stat = next((f[2:] for f in fields if f.startswith("i/")), "")
+            w_stat = next((f[2:] for f in fields if f.startswith("w/")), "")
+            if i_stat in ("crlf", "mixed"):
+                index_bad.append(f"{path} (index {i_stat})")
+            elif w_stat in ("crlf", "mixed"):
+                smudged.append(path)
+    except (OSError, subprocess.SubprocessError):
+        index_available = False
+
+    if not index_available:
+        crlf = [rel for rel, p in files if b"\r\n" in p.read_bytes()]
+        add("lf-only-endings", not crlf,
+            f"git unavailable - checked disk bytes: {len(files)} text files"
+            if not crlf else "CRLF on disk: " + ", ".join(crlf))
+    else:
+        for rel, p in files:
+            if rel in tracked_paths:
+                continue
+            if b"\r\n" in p.read_bytes():
+                untracked_bad.append(rel)
+        if not index_bad and not untracked_bad:
+            note = f"{len(tracked_paths)} tracked text files index-LF"
+            if smudged:
+                note += (f"; {len(smudged)} CRLF on disk (core.autocrlf smudge, "
+                         "harmless - index is what gets committed)")
+            add("lf-only-endings", True, note)
+        else:
+            parts = []
+            if index_bad:
+                parts.append("index CRLF (would commit CRLF): " + ", ".join(index_bad))
+            if untracked_bad:
+                parts.append("untracked CRLF on disk: " + ", ".join(untracked_bad))
+            add("lf-only-endings", False, "; ".join(parts))
 
     # 4. KEEP symbols
     missing = []
