@@ -1,0 +1,55 @@
+name: QA Phase 1
+
+# Deterministic QA for the self-hosted Windows runner: build, warnings gate,
+# source-integrity checks, existing unit/render tests, package verification,
+# machine-readable summary + human report. NEVER launches the game, never
+# touches OpenXR/SteamVR, never runs outside this repository's workspace.
+#
+# Security model (see qa/SECURITY.md):
+#   * push-only triggers on same-repo branches - fork PR code never executes
+#   * permissions: contents: read (nothing else)
+#   * only two official actions, pinned to full commit SHAs
+#   * concurrency group serializes QA runs (no parallel jobs on the runner)
+#   * runner workspace is wiped by actions/checkout between runs (clean: true)
+
+on:
+  push:
+    branches:
+      - main
+      - 'arena/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-phase1-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    name: Build, tests, checks
+    runs-on: self-hosted
+    timeout-minutes: 45
+    steps:
+      - name: Checkout (pinned)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # git describe --tags --dirty feeds MOD_VERSION
+
+      - name: Phase 1 QA - build, tests, checks, report
+        shell: powershell
+        run: .\qa\phase1.ps1
+
+      - name: Upload QA outputs and build artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-phase1-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            qa/out/
+            vr/bin/d3d9.dll
+            vr/bin/nfsmw_vr_host.exe
+            vr/bin/nfsmw_crashdump.exe
+          retention-days: 14
+          if-no-files-found: warn
