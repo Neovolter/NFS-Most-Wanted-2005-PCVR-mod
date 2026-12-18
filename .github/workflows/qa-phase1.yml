@@ -29,7 +29,7 @@ concurrency:
 jobs:
   build-and-verify:
     name: Build, tests, checks
-    runs-on: self-hosted
+    runs-on: [self-hosted, Windows, X64]   # Windows/x64 only: .cmd scripts, MSVC, D3D9, PowerShell
     timeout-minutes: 45
     steps:
       - name: Checkout (pinned)

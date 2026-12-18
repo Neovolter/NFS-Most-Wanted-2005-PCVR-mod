@@ -7,7 +7,9 @@ reports, writes:
   * <out>/REPORT.md      - human-readable report
   * appends REPORT.md to $GITHUB_STEP_SUMMARY when running in Actions
 
-Exit code 0 if no step failed (skipped steps do not fail), 1 otherwise.
+Exit code 0 only when steps.json is complete (all required steps present)
+and no step failed; 1 otherwise - missing/empty/partial input always fails,
+never a vacuous green. Skipped steps do not fail.
 """
 import argparse
 import json
@@ -40,19 +42,44 @@ def main() -> int:
     out = Path(args.out).resolve()
     repo = out.parent.parent  # qa/out -> repo root
 
-    steps = load_json(out / "steps.json", [])
-    if isinstance(steps, dict):
-        steps = [steps]
+    # steps.json is REQUIRED: a missing/empty/partial run must never report
+    # green (review finding 3: defaulting to [] let an empty dir PASS 0 steps).
+    REQUIRED_STEPS = ("preflight-python", "source-integrity", "build",
+                      "unit-tests", "render-tests", "package-verify")
+    steps = []
+    input_error = None
+    spath = out / "steps.json"
+    if not spath.is_file():
+        input_error = "steps.json missing - the orchestrator never finished"
+    else:
+        try:
+            steps = json.loads(spath.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            input_error = f"steps.json unreadable/invalid: {e}"
+            steps = []
+        else:
+            if isinstance(steps, dict):
+                steps = [steps]
+            if not isinstance(steps, list) or not steps:
+                input_error = "steps.json is empty"
+                steps = []
+            else:
+                present = {s.get("step") for s in steps}
+                missing = [n for n in REQUIRED_STEPS if n not in present]
+                if missing:
+                    input_error = ("steps.json missing required steps: "
+                                   + ", ".join(missing))
     integrity = load_json(out / "source_integrity.json", None)
     package = load_json(out / "package_verify.json", None)
 
     failed = [s for s in steps if s.get("status") == "fail"]
     skipped = [s for s in steps if s.get("status") == "skipped"]
-    overall = not failed
+    overall = input_error is None and not failed
 
     summary = {
         "schema": 1,
         "overall_pass": overall,
+        "input_error": input_error,
         "when_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "commit": git(repo, "rev-parse", "--short", "HEAD"),
         "branch": git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
@@ -75,6 +102,12 @@ def main() -> int:
         "",
         f"**{verdict}** - commit `{summary['commit']}` ({summary['branch']})"
         + (f", `{summary['describe']}`" if summary["describe"] else ""),
+    ]
+    if input_error:
+        lines += ["",
+                  f"**Input error:** {input_error} - an incomplete QA run is "
+                  "reported as FAIL, never as green."]
+    lines += [
         "",
         f"_Generated {summary['when_utc']}_",
         "",
@@ -118,7 +151,8 @@ def main() -> int:
             fh.write(report + "\n")
 
     print(f"make_report: {verdict} ({len(steps)} steps, "
-          f"{len(failed)} failed, {len(skipped)} skipped)")
+          f"{len(failed)} failed, {len(skipped)} skipped)"
+          + (f" - INPUT ERROR: {input_error}" if input_error else ""))
     return 0 if overall else 1
 
 

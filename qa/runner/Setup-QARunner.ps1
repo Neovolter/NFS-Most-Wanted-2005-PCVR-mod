@@ -54,7 +54,23 @@ if (-not $py) { Write-Warning 'Python 3 not found on PATH. Install Python 3 (sys
 $plainPwd = $null
 $existing = Get-LocalUser -Name $Account -ErrorAction SilentlyContinue
 if ($existing) {
-    Write-Host "[ok] account '$Account' already exists - reusing it." -ForegroundColor Green
+    # Reuse only a STANDARD user: a privileged pre-existing account would give
+    # every QA job admin rights (review finding 1). SID lookup is locale-proof
+    # (localized Windows names the Administrators group in the local language).
+    $admins = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue
+    $isAdmin = $false
+    if ($admins) {
+        $isAdmin = [bool](Get-LocalGroupMember -Group $admins -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "*\$Account" })
+    }
+    if ($isAdmin) {
+        Write-Host "[FAIL] existing account '$Account' is a member of Administrators." -ForegroundColor Red
+        Write-Host "  The QA runner must be a dedicated standard user (qa/SECURITY.md)." -ForegroundColor Red
+        Write-Host "  Fix: remove it from Administrators (lusrmgr.msc) or delete the account," -ForegroundColor Red
+        Write-Host "  then re-run this script. Nothing was configured." -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "[ok] account '$Account' already exists - standard user, reusing it." -ForegroundColor Green
 } else {
     Write-Host ''
     Write-Host 'Press Enter to auto-generate a strong password for the new account, or type your own:' -ForegroundColor Yellow
@@ -69,7 +85,13 @@ if ($existing) {
     }
     net user $Account $plainPwd /add | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "net user failed (exit $LASTEXITCODE). Use a password with upper+lower+digit+symbol, 12+ chars, no spaces." }
-    # deliberately NOT added to any group: default Users membership only.
+    # deliberately NOT added to any group: default Users membership only -
+    # belt-and-suspenders: verify it actually is not privileged before going on.
+    $admins = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue
+    if ($admins -and (Get-LocalGroupMember -Group $admins -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "*\$Account" })) {
+        throw "account '$Account' unexpectedly landed in Administrators - aborting before any runner config."
+    }
     Write-Host "[ok] non-administrator account '$Account' created." -ForegroundColor Green
     Write-Host ''
     Write-Host '======================================================' -ForegroundColor Magenta
