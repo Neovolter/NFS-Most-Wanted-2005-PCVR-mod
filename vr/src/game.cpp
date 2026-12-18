@@ -1422,6 +1422,11 @@ bool DrivingUnpaused() {
     // Short-circuit order preserved from the pre-instrumentation version: Sim::GetState is
     // only probed in the world, ShouldPauseSimulation only while the sim runs - their
     // preconditions outside those states are unverified. Skipped probes log as -1.
+    // Player-vehicle registry count (vector 0x0092D908 +0xC, tester R66-R68): a plain data
+    // read, always safe - 0 through roster/grid setup, 1 once the player vehicle spawns at
+    // engine start and throughout free-roam: the race/control phase signal the first three
+    // inputs cannot provide (without it the gate opens when the roster FE closes - R59).
+    const uint32_t veh = *(volatile uint32_t*)0x0092D914;
     const bool inWorld = ((bool(__cdecl*)())kInWorld)();
     int sim = -1;
     int paused = -1;
@@ -1430,15 +1435,15 @@ bool DrivingUnpaused() {
         sim = ((int(__cdecl*)())kSimGetState)();
         if (sim == 3) {
             paused = *(void**)kFEManager && ((bool(__cdecl*)(bool))kShouldPauseSim)(true) ? 1 : 0;
-            on = paused == 0;
+            on = paused == 0 && veh != 0;
         }
     }
     // Gate transitions only: the adaptive ladder is held while this is false, so the log
     // shows exactly which input opened or closed it (race grid setup opens it pre-GO - R59).
     static bool wasOn = false;
     if (on != wasOn) {
-        Log("game: driving gate %s (inWorld=%d sim=%d paused=%d)",
-            on ? "open" : "closed", inWorld ? 1 : 0, sim, paused);
+        Log("game: driving gate %s (inWorld=%d sim=%d paused=%d veh=%u)",
+            on ? "open" : "closed", inWorld ? 1 : 0, sim, paused, (unsigned)veh);
         wasOn = on;
     }
     return on;
