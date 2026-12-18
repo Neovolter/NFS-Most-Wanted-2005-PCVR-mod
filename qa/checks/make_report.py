@@ -38,14 +38,24 @@ def load_json(path: Path, default):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="qa/out")
+    ap.add_argument("--repo", default=None,
+                    help="repository to stamp into the report; default: "
+                         "inferred from --out (grandparent + git search)")
     args = ap.parse_args()
     out = Path(args.out).resolve()
-    repo = out.parent.parent  # qa/out -> repo root
+    # Footnote hardening: allow pinning the repo explicitly; the default
+    # inference follows git's upward search and could otherwise pick up an
+    # unrelated repository that happens to contain the --out directory.
+    repo = Path(args.repo).resolve() if args.repo else out.parent.parent
 
     # steps.json is REQUIRED: a missing/empty/partial run must never report
     # green (review finding 3: defaulting to [] let an empty dir PASS 0 steps).
     REQUIRED_STEPS = ("preflight-python", "source-integrity", "build",
                       "unit-tests", "render-tests", "package-verify")
+    # Follow-up review #1: skipped is only legitimate for steps phase1 can
+    # actually skip (session gate / -SkipRenderTests); everyone else must be
+    # pass or fail - an unknown/missing status can never count as green.
+    SKIPPABLE_STEPS = {"render-tests"}
     steps = []
     input_error = None
     spath = out / "steps.json"
@@ -64,11 +74,34 @@ def main() -> int:
                 input_error = "steps.json is empty"
                 steps = []
             else:
-                present = {s.get("step") for s in steps}
+                problems = []
+                present = {}
+                for i, s in enumerate(steps):
+                    if not isinstance(s, dict):
+                        problems.append(f"entry #{i} is not an object")
+                        continue
+                    name = s.get("step")
+                    st = s.get("status")
+                    if not isinstance(name, str) or not name:
+                        problems.append(f"entry #{i} has no step name")
+                        continue
+                    if name in present:
+                        problems.append(f"duplicate step entry: {name}")
+                    present[name] = True
+                    if st not in ("pass", "fail", "skipped"):
+                        problems.append(
+                            f"{name}: status={st!r} (must be pass/fail/skipped)")
+                    elif st == "skipped" and name not in SKIPPABLE_STEPS:
+                        problems.append(
+                            f"{name}: skipped is only allowed for "
+                            + "/".join(sorted(SKIPPABLE_STEPS)))
                 missing = [n for n in REQUIRED_STEPS if n not in present]
                 if missing:
-                    input_error = ("steps.json missing required steps: "
+                    problems.insert(0, "missing required steps: "
                                    + ", ".join(missing))
+                if problems:
+                    input_error = "steps.json invalid: " + "; ".join(problems)
+    steps = [s for s in steps if isinstance(s, dict)]  # junk already reported
     integrity = load_json(out / "source_integrity.json", None)
     package = load_json(out / "package_verify.json", None)
 

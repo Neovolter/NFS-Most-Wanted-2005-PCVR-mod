@@ -50,27 +50,60 @@ $py = $null
 foreach ($c in 'py', 'python', 'python3') { if (Get-Command $c -ErrorAction SilentlyContinue) { $py = $c; break } }
 if (-not $py) { Write-Warning 'Python 3 not found on PATH. Install Python 3 (system-wide) - the QA checks require it.' }
 
+# Membership helper: every local group the account belongs to EXCEPT the
+# default Users group (S-1-5-32-545). SID-based, so localized Windows cannot
+# dodge the check; the WinNT provider reads the account's own group list (no
+# per-group member translation, which breaks on MSA/AAD principals). Throws
+# when membership cannot be enumerated - callers fail closed (follow-up
+# review finding 2: validate memberships, refuse if the check cannot run).
+function Get-NonStandardGroupList([string]$UserName) {
+    try {
+        $account = [ADSI]"WinNT://./$UserName,user"
+        $groups = @($account.Groups())
+    } catch {
+        throw "cannot enumerate memberships for '$UserName': $($_.Exception.Message)"
+    }
+    if ($groups.Count -eq 0) {
+        throw "membership enumeration for '$UserName' returned 0 groups - cannot verify"
+    }
+    $offenders = @()
+    foreach ($g in $groups) {
+        try {
+            $sid = New-Object System.Security.Principal.SecurityIdentifier(([ADSI]$g).objectSid, 0)
+        } catch {
+            throw "cannot resolve a group of '$UserName' to a SID: $($_.Exception.Message)"
+        }
+        if ($sid.Value -ne 'S-1-5-32-545') {
+            $offenders += $sid.Value + ' (' + ([ADSI]$g).Name + ')'
+        }
+    }
+    return $offenders
+}
+
 # --- 1. dedicated non-admin account ------------------------------------------
 $plainPwd = $null
 $existing = Get-LocalUser -Name $Account -ErrorAction SilentlyContinue
 if ($existing) {
-    # Reuse only a STANDARD user: a privileged pre-existing account would give
-    # every QA job admin rights (review finding 1). SID lookup is locale-proof
-    # (localized Windows names the Administrators group in the local language).
-    $admins = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue
-    $isAdmin = $false
-    if ($admins) {
-        $isAdmin = [bool](Get-LocalGroupMember -Group $admins -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like "*\$Account" })
-    }
-    if ($isAdmin) {
-        Write-Host "[FAIL] existing account '$Account' is a member of Administrators." -ForegroundColor Red
-        Write-Host "  The QA runner must be a dedicated standard user (qa/SECURITY.md)." -ForegroundColor Red
-        Write-Host "  Fix: remove it from Administrators (lusrmgr.msc) or delete the account," -ForegroundColor Red
-        Write-Host "  then re-run this script. Nothing was configured." -ForegroundColor Red
+    # Reuse only when memberships are VERIFIED Users-only (qa/SECURITY.md):
+    # catches any privileged group, not just Administrators (follow-up
+    # review finding 2), and fails closed if the check cannot complete.
+    try {
+        $offenders = @(Get-NonStandardGroupList $Account)
+    } catch {
+        Write-Host "[FAIL] membership check could not be completed: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "  Fail-closed: the account is accepted only when its memberships" -ForegroundColor Red
+        Write-Host "  can be verified as Users-only. Nothing was configured." -ForegroundColor Red
         exit 1
     }
-    Write-Host "[ok] account '$Account' already exists - standard user, reusing it." -ForegroundColor Green
+    if ($offenders.Count -gt 0) {
+        Write-Host "[FAIL] existing account '$Account' has memberships beyond Users:" -ForegroundColor Red
+        foreach ($o in $offenders) { Write-Host "         $o" -ForegroundColor Red }
+        Write-Host "  qa/SECURITY.md requires the runner account's only local membership" -ForegroundColor Red
+        Write-Host "  to be Users. Fix: remove it from those groups (lusrmgr.msc) or delete" -ForegroundColor Red
+        Write-Host "  the account, then re-run this script. Nothing was configured." -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "[ok] account '$Account' already exists - Users-only membership verified, reusing it." -ForegroundColor Green
 } else {
     Write-Host ''
     Write-Host 'Press Enter to auto-generate a strong password for the new account, or type your own:' -ForegroundColor Yellow
@@ -86,13 +119,17 @@ if ($existing) {
     net user $Account $plainPwd /add | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "net user failed (exit $LASTEXITCODE). Use a password with upper+lower+digit+symbol, 12+ chars, no spaces." }
     # deliberately NOT added to any group: default Users membership only -
-    # belt-and-suspenders: verify it actually is not privileged before going on.
-    $admins = Get-LocalGroup -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue
-    if ($admins -and (Get-LocalGroupMember -Group $admins -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like "*\$Account" })) {
-        throw "account '$Account' unexpectedly landed in Administrators - aborting before any runner config."
+    # belt-and-suspenders: verify Users-only for real before going on; any
+    # enumeration failure throws, so this fails closed too.
+    try {
+        $offenders = @(Get-NonStandardGroupList $Account)
+    } catch {
+        throw "membership check could not be completed after account creation: $($_.Exception.Message)"
     }
-    Write-Host "[ok] non-administrator account '$Account' created." -ForegroundColor Green
+    if ($offenders.Count -gt 0) {
+        throw "account '$Account' has non-Users memberships after creation: $($offenders -join ', ') - aborting before any runner config."
+    }
+    Write-Host "[ok] non-administrator account '$Account' created (Users-only verified)." -ForegroundColor Green
     Write-Host ''
     Write-Host '======================================================' -ForegroundColor Magenta
     Write-Host " ACCOUNT PASSWORD (shown once, store it now):" -ForegroundColor Magenta
