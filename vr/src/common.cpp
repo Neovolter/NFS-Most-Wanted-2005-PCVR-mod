@@ -131,6 +131,14 @@ void LoadConfig() {
     if (!(c.fovScale > 0.0f && std::isfinite(c.fovScale))) c.fovScale = 1.0f;
     GetPrivateProfileStringA("VR", "Resolution", c.resolution, c.resolution, sizeof(c.resolution), ini);
     c.resolutionScale = ReadFloat(ini, "ResolutionScale", c.resolutionScale);
+    c.eyeMsaa = ReadInt(ini, "EyeMsaa", c.eyeMsaa);
+    if (c.eyeMsaa < -1) c.eyeMsaa = -1;
+    if (c.eyeMsaa > 16) c.eyeMsaa = 16;
+    // Only the D3D9 multisample counts (NONE=0 and 2/4/8/16 samples) are meaningful; anything else is ignored.
+    if (c.eyeMsaa > 0 && c.eyeMsaa != 2 && c.eyeMsaa != 4 && c.eyeMsaa != 8 && c.eyeMsaa != 16) c.eyeMsaa = -1;
+    c.adaptiveResolution = ReadInt(ini, "AdaptiveResolution", c.adaptiveResolution ? 1 : 0) != 0;
+    c.adaptiveMinScale = ReadFloat(ini, "AdaptiveMinScale", c.adaptiveMinScale);
+    if (!(c.adaptiveMinScale >= 0.3f && c.adaptiveMinScale <= 1.0f)) c.adaptiveMinScale = 0.6f;
     c.levelRoll = ReadFloat(ini, "LevelRoll", c.levelRoll);
     c.levelPitch = ReadFloat(ini, "LevelPitch", c.levelPitch);
     c.screenDistance = ReadFloat(ini, "ScreenDistance", c.screenDistance);

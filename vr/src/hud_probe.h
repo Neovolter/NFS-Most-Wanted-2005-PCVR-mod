@@ -23,11 +23,9 @@ private:
     HudProbeAtlas(const HudProbeAtlas&) = delete;
     HudProbeAtlas& operator=(const HudProbeAtlas&) = delete;
     IDirect3DTexture9* texture_ = nullptr;
-    IDirect3DSurface9 *surface_ = nullptr, *target_ = nullptr;
+    IDirect3DSurface9* surface_ = nullptr;
     IDirect3DStateBlock9* state_ = nullptr;
-    D3DMULTISAMPLE_TYPE samples_ = D3DMULTISAMPLE_NONE;
-    DWORD quality_ = 0;
-    bool valid_ = false, failed_ = false;
+    bool valid_ = false, failed_ = false, cleared_ = false;
 };
 
 void HudProbe_Install();
@@ -42,6 +40,7 @@ IDirect3DTexture9* HudProbe_Texture();
 bool HudComponents_Ready();
 IDirect3DTexture9* HudComponents_Texture(int element);
 IDirect3DSurface9* HudComponents_Remaining();
+bool HudComponents_HasRemaining();
 // The part of the HUD picture (left, top, right, bottom: shares of its width and height) that
 // element's cell shows, so it can be placed exactly as a crop of that picture would be.
 bool HudComponents_Coverage(int element, float out[4]);
