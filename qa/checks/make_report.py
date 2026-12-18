@@ -117,8 +117,8 @@ def main() -> int:
         "commit": git(repo, "rev-parse", "--short", "HEAD"),
         "branch": git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
         "describe": git(repo, "describe", "--tags", "--always", "--dirty"),
-        "failed_steps": [s["step"] for s in failed],
-        "skipped_steps": [s["step"] for s in skipped],
+        "failed_steps": [s.get("step") or "<unnamed>" for s in failed],
+        "skipped_steps": [s.get("step") or "<unnamed>" for s in skipped],
         "steps": steps,
         "details": {
             "source_integrity": integrity,
@@ -148,8 +148,19 @@ def main() -> int:
         "|---|---|---|---|",
     ]
     for s in steps:
-        lines.append(f"| {s.get('step','?')} | {s.get('status','?').upper()} "
-                     f"| {s.get('detail','')} | {s.get('seconds','')} |")
+        # Safe formatting: a malformed row (missing/non-string step, null
+        # status) must still render - input_error already fails the report;
+        # a traceback here would suppress the diagnostic report itself.
+        name = s.get("step")
+        if not isinstance(name, str) or not name:
+            name = "?"
+        st = s.get("status")
+        st = st.upper() if isinstance(st, str) and st else "?"
+        detail = s.get("detail")
+        detail = "" if detail is None else str(detail)
+        sec = s.get("seconds")
+        sec = "" if sec is None else str(sec)
+        lines.append(f"| {name} | {st} | {detail} | {sec} |")
 
     if integrity is not None:
         lines += ["", "## Source integrity", ""]
@@ -168,7 +179,8 @@ def main() -> int:
 
     if skipped:
         lines += ["", "> Skipped steps: "
-                  + ", ".join(f"`{s['step']}`" for s in skipped)
+                  + ", ".join(f"`{s.get('step') or '<unnamed>'}`"
+                              for s in skipped)
                   + " - skipped is visible, not a pass. See each detail above."]
 
     lines += ["", "---",
