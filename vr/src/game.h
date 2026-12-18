@@ -19,6 +19,10 @@ void Game_EndOfFrame();
 // True while an enabled third-person cinematic owns the player camera.
 bool Game_CinematicCameraThisFrame();
 
+// True while the game is in the world with the simulation running and unpaused - false on
+// loading screens, the front end, results screens, and while the sim is paused.
+bool DrivingUnpaused();
+
 // Toggles the level-horizon camera at runtime.
 void Game_ToggleLevel();
 

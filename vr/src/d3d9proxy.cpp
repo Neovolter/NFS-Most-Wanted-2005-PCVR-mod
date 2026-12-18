@@ -20,6 +20,7 @@
 #include "d3d9device_gen.h"
 #include <d3dcommon.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 #include <string>
 #include <unordered_map>
@@ -74,12 +75,14 @@ static class DeviceWrap* s_wrap = nullptr;  // the proxy device the game holds (
 static bool s_xr;
 static bool s_active;                     // this copy runs the mod (see DllMain)
 static IDirect3DTexture9* s_eyeTex[3];    // left, right, HUD (shared with D3D11)
+static IDirect3DTexture9* s_hudLayerCopy; // pre-overlay HUD snapshot for the desktop broadcast renderer (P2)
 static IDirect3DSurface9* s_eyeSurf[3];
 static IDirect3DSurface9* s_hudRT;        // HUD is drawn here (matches the back buffer's MSAA)
 static IDirect3DTexture9* s_modOverlayTex;
 static IDirect3DSurface9* s_modOverlaySurf;
 
 static IDirect3DSurface9* s_backBuffer;   // held while the HUD phase is active
+static IDirect3DSurface9* s_hudPrevRT;    // round 13: the target the HUD phase interrupted; restored at phase end
 static IDirect3DSurface9* s_frameRT;      // render target/depth held from the frame's first eye
 static IDirect3DSurface9* s_frameDS;
 static bool s_hudPhase, s_hudValid;
@@ -97,7 +100,10 @@ static int s_dumpIndex;
 static void* s_hideTex[3];               // draws sampling these are left out (the HUD mirror)
 static void* s_boundTex[4];              // textures bound to stages 0..3
 static void* s_curIndices;               // index buffer the game last set
+static bool s_ibDirty = true;            // recompute s_ibFlags before DrawIndexedPrimitive
+static unsigned s_ibFlags;               // bit 1: mirror/glass, bit 2: wheel, bit 4: dash/color/driver
 static bool s_texHidden;                 // one of them is hidden
+static IDirect3DQuery9* s_eyeFlush;      // non-blocking command-buffer flush after Eye 0 capture
 
 // 16x anisotropic filtering ([VR] Anisotropic): a sampler the game sets to linear minification is
 // switched to anisotropic, except while a depth texture is bound to it (the shadow map: its
@@ -123,12 +129,43 @@ static bool s_inAdaptiveReset = false;
 // space. Every adaptive step is a uniform scale of this baseline, so they can be remapped to the live buffer.
 static UINT s_gameBBW = 0, s_gameBBH = 0;
 static IDirect3DSurface9* s_bbSurface = nullptr;  // live back-buffer surface; remap only applies to it
+// [VR] Round 5: the PRE-STEP back buffer, kept as a pointer VALUE with no reference (D3D9 rejects
+// Reset while any back-buffer reference is outstanding - see the Codex P1 note in DeviceWrap::Reset).
+// If the game or another mod cached the old surface before an adaptive step, every probe that only
+// compared against the live s_bbSurface was blind to writes into this one.
+static UINT s_prevBBW, s_prevBBH;
+// Round 15/16/17 (Codex P2): every surface an adaptive step retired - pointer VALUE only (an
+// AddRef would fail the next Reset) plus the descriptor captured while it was still alive, so a
+// later address reuse by an unrelated surface can be told apart instead of matched blindly.
+// Kept until it can no longer be used: a record is dropped only by descriptor mismatch (the
+// address now belongs to something else) or by a fresh device - never by cache pressure.
+struct RetiredBB { IDirect3DSurface9* addr; UINT w, h; DWORD fmt; };
+static std::vector<RetiredBB> s_retiredBB;
+static bool IsRetiredBB(IDirect3DSurface9* s) {
+    if (!s) return false;
+    for (size_t i = 0; i < s_retiredBB.size(); i++) {
+        if (s_retiredBB[i].addr != s) continue;
+        // Address hit: callers only pass surfaces that are currently bound/alive, so GetDesc is
+        // safe. A different size/format means D3D reused the address for an unrelated surface -
+        // drop the dead record and do not match (round 16, Codex P2).
+        D3DSURFACE_DESC d;
+        bool live = SUCCEEDED(s->GetDesc(&d)) && s_retiredBB[i].w == d.Width &&
+                    s_retiredBB[i].h == d.Height && s_retiredBB[i].fmt == (DWORD)d.Format;
+        if (!live) s_retiredBB.erase(s_retiredBB.begin() + i);
+        return live;
+    }
+    return false;
+}
 // [VR] EyeMsaa cap validation (Codex P2): the IDirect3D9 + adapter/type are captured at device
 // creation so AdjustPresentParams can verify the chosen MSAA count is actually supported.
 static IDirect3D9* s_d3d = nullptr;
 static UINT s_adapter = 0;
 static D3DDEVTYPE s_devType = D3DDEVTYPE_HAL;
 static void UpdateAdaptiveResolution(float frameMs, float budgetMs);  // defined after DeviceWrap
+// Declared here: defined after DeviceWrap, where s_bbW lives.
+static bool AdaptiveResizeActive();
+static void DumpSurface(IDirect3DSurface9* source, const char* name);   // defined later
+
 // What the game asks for, for the log: minification filters set, by value (none, point, linear,
 // anisotropic, other), and how many we turned anisotropic.
 static unsigned s_minFilterAsked[5], s_minFilterTurned;
@@ -207,6 +244,8 @@ static void ResetTextureCaches() {
     memset(s_stageDepth, 0, sizeof(s_stageDepth));
     UpdateHiddenTextureState();
     s_curIndices = nullptr;
+    s_ibDirty = true;
+    s_ibFlags = 0;
 }
 
 void D3D_HideTextures(void* a, void* b, void* c) {
@@ -252,6 +291,10 @@ static void ReleaseSavedState() {
     s_savedStateTried = false;
 }
 
+// round 19: ReleaseEyeTargets resets the bridge's stage texture; the definition sits with
+// BridgeFrameToBB further down (VS 2026 + SDK 10.0.26100 build fix - C3861)
+static void ReleaseBridgeStage();
+
 static void ReleaseEyeTargets() {
     // Reset/release normally End the phase first. Keep this safe for an eye-size rebuild too:
     // no pointer or render-state override belonging to the old targets may outlive them.
@@ -263,9 +306,14 @@ static void ReleaseEyeTargets() {
     s_skipPostPass = false;
     if (s_backBuffer) s_backBuffer->Release();
     s_backBuffer = nullptr;
+    if (s_hudPrevRT) s_hudPrevRT->Release();
+    s_hudPrevRT = nullptr;
     if (s_frameRT) s_frameRT->Release();
     if (s_frameDS) s_frameDS->Release();
     s_frameRT = s_frameDS = nullptr;
+    ReleaseBridgeStage();   // round 16: DEFAULT-pool stage would fail the next Reset
+    if (s_hudLayerCopy) s_hudLayerCopy->Release();   // DEFAULT-pool: must not outlive the Reset
+    s_hudLayerCopy = nullptr;
     HudProbe_Release();
     for (int i = 0; i < 3; i++) {
         if (s_eyeSurf[i]) s_eyeSurf[i]->Release();
@@ -317,12 +365,175 @@ static bool EnsureEyeTargets(int w, int h, D3DMULTISAMPLE_TYPE ms, DWORD msQuali
     return s_eyeOk;
 }
 
+// Round 13: after an adaptive Reset the game keeps compositing into its original (retired) back
+// buffer, so the LIVE swapchain buffer nobody writes holds recycled memory - the mosaic, and its
+// aligned-reuse variant that looks like a top-left crop. Re-establish the invariant every reader
+// downstream relies on (eyes, spectator, Present, the sig): the live back buffer holds a scaled
+// copy of the frame. Gated on AdaptiveResizeActive only - when no step is in effect the game's
+// own composite already lands on the live back buffer and this would double-copy it.
+// Round 16 (Codex P2): a standalone frame target has no texture container - stage it into a
+// cached texture of the SAME format (StretchRect same-format is always legal) for the bridge's
+// fixed-function conversion draw. DEFAULT pool: released with the eye targets, i.e. before Reset.
+static IDirect3DTexture9* s_bridgeStageTex;
+static UINT s_bridgeStageW, s_bridgeStageH;
+static int s_bridgeStageFmt = -1;
+static void ReleaseBridgeStage() {
+    if (s_bridgeStageTex) s_bridgeStageTex->Release();
+    s_bridgeStageTex = nullptr;
+    s_bridgeStageFmt = -1;
+}
+static void BridgeFrameToBB(IDirect3DSurface9* bb) {
+    if (!s_dev || !bb || !s_frameRT || !AdaptiveResizeActive()) return;
+    // A destination bound as the current render target is rejected by StretchRect; the game never
+    // targets the live buffer (adaptive-window counters: onBB=0) but guard anyway. Source-bound is
+    // fine - the sig path already StretchRects from the bound frame every sample.
+    IDirect3DSurface9* cur = nullptr;
+    if (SUCCEEDED(s_dev->GetRenderTarget(0, &cur)) && cur) {
+        bool dstBound = (cur == bb);
+        cur->Release();
+        if (dstBound) return;
+    }
+    D3DSURFACE_DESC fd = {}, bd = {};
+    if (FAILED(s_frameRT->GetDesc(&fd)) || FAILED(bb->GetDesc(&bd))) return;
+    HRESULT hr = s_dev->StretchRect(s_frameRT, nullptr, bb, nullptr, D3DTEXF_LINEAR);
+    if (SUCCEEDED(hr)) return;
+    // Round 18 (Codex P2): StretchRect can fail even for equal formats (driver support varies,
+    // linear-filter caps), so EVERY failure - not just format mismatches - falls through to the
+    // fixed-function draw below; the stage copy uses D3DTEXF_NONE, the broadest support.
+    static bool warned;
+    if (!warned) {
+        warned = true;
+        Log("d3d9: frame->bb StretchRect failed hr=0x%08lx fmt=%d/%d - trying the draw fallback",
+            (unsigned long)hr, (int)fd.Format, (int)bd.Format);
+    }
+    // Round 16 (Codex P2): StretchRect cannot convert pairings like the widescreen fix's float
+    // frame -> 8-bit back buffer - sample the frame through the fixed-function pipeline instead
+    // (the dump fallback's proven path): texture container if it has one, staged copy otherwise.
+    IDirect3DBaseTexture9* btex = nullptr;
+    bool fromContainer =
+        SUCCEEDED(s_frameRT->GetContainer(__uuidof(IDirect3DTexture9), (void**)&btex)) && btex;
+    if (!fromContainer) {
+        if (!s_bridgeStageTex || s_bridgeStageW != fd.Width || s_bridgeStageH != fd.Height ||
+            s_bridgeStageFmt != (int)fd.Format) {
+            ReleaseBridgeStage();
+            if (FAILED(s_dev->CreateTexture(fd.Width, fd.Height, 1, D3DUSAGE_RENDERTARGET, fd.Format,
+                                            D3DPOOL_DEFAULT, &s_bridgeStageTex, nullptr))) {
+                static bool warned2;
+                if (!warned2) {
+                    warned2 = true;
+                    Log("d3d9: frame->bb bridge: stage CreateTexture(fmt=%d) failed hr=0x%08lx",
+                        (int)fd.Format, (unsigned long)hr);
+                }
+                return;
+            }
+            s_bridgeStageW = fd.Width;
+            s_bridgeStageH = fd.Height;
+            s_bridgeStageFmt = (int)fd.Format;
+        }
+        IDirect3DSurface9* lvl = nullptr;
+        HRESULT stageHr = s_bridgeStageTex->GetSurfaceLevel(0, &lvl);
+        if (SUCCEEDED(stageHr) && lvl)
+            stageHr = s_dev->StretchRect(s_frameRT, nullptr, lvl, nullptr, D3DTEXF_NONE);
+        if (FAILED(stageHr) || !lvl) {
+            if (lvl) lvl->Release();
+            static bool warned3;
+            if (!warned3) {
+                warned3 = true;
+                Log("d3d9: frame->bb bridge: stage copy failed hr=0x%08lx", (unsigned long)stageHr);
+            }
+            return;
+        }
+        lvl->Release();
+        btex = s_bridgeStageTex;
+    }
+    // State blocks do not cover the render target, depth-stencil or viewport - save those by hand
+    // (same discipline as the dump fallback draw).
+    IDirect3DSurface9* prevRT = nullptr;
+    IDirect3DSurface9* prevDS = nullptr;
+    D3DVIEWPORT9 prevVP = {};
+    s_dev->GetRenderTarget(0, &prevRT);
+    s_dev->GetDepthStencilSurface(&prevDS);
+    s_dev->GetViewport(&prevVP);
+    IDirect3DStateBlock9* sb = nullptr;
+    s_dev->CreateStateBlock(D3DSBT_ALL, &sb);
+    if (!sb) {
+        static bool warned4;
+        if (!warned4) {
+            warned4 = true;
+            Log("d3d9: frame->bb bridge: CreateStateBlock failed - conversion skipped");
+        }
+        if (fromContainer) btex->Release();
+        if (prevRT) { prevRT->Release(); }
+        if (prevDS) { prevDS->Release(); }
+        return;
+    }
+    s_dev->SetRenderTarget(0, bb);
+    s_dev->SetDepthStencilSurface(nullptr);
+    D3DVIEWPORT9 vp = {0, 0, bd.Width, bd.Height, 0.0f, 1.0f};
+    s_dev->SetViewport(&vp);
+    s_dev->SetTexture(0, btex);
+    s_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    s_dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    s_dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    s_dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    s_dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    s_dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    s_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    s_dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    s_dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    s_dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    s_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    s_dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    s_dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    s_dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    s_dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    s_dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
+                                                  D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA);
+                                                                           // a leftover multipass
+                                                                           // mask must not drop
+                                                                           // channels; the state
+                                                                           // block restores it
+    s_dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);   // the bridge scales, unlike
+    s_dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);   // the dump's pixel copy
+    s_dev->SetVertexShader(nullptr);
+    s_dev->SetPixelShader(nullptr);
+    s_dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    s_dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    s_dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+    struct BridgeV { float x, y, z, rhw, u, v; };
+    BridgeV q[4] = {
+        {-0.5f, -0.5f, 0.0f, 1.0f, 0.0f, 0.0f},
+        {(float)bd.Width - 0.5f, -0.5f, 0.0f, 1.0f, 1.0f, 0.0f},
+        {-0.5f, (float)bd.Height - 0.5f, 0.0f, 1.0f, 0.0f, 1.0f},
+        {(float)bd.Width - 0.5f, (float)bd.Height - 0.5f, 0.0f, 1.0f, 1.0f, 1.0f},
+    };
+    HRESULT bs = s_dev->BeginScene();
+    HRESULT dr = s_dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(BridgeV));
+    if (SUCCEEDED(bs)) s_dev->EndScene();
+    sb->Apply();
+    sb->Release();
+    if (prevRT) { s_dev->SetRenderTarget(0, prevRT); prevRT->Release(); }
+    s_dev->SetDepthStencilSurface(prevDS);
+    if (prevDS) prevDS->Release();
+    s_dev->SetViewport(&prevVP);
+    if (fromContainer) btex->Release();
+    if (FAILED(dr)) {
+        static bool warned5;
+        if (!warned5) {
+            warned5 = true;
+            Log("d3d9: frame->bb bridge conversion draw failed hr=0x%08lx (BeginScene hr=0x%08lx)",
+                (unsigned long)dr, (unsigned long)bs);
+        }
+    }
+}
+
 void D3D_CaptureEye(int eye) {
     if (!s_dev) return;
     IDirect3DSurface9* bb = nullptr;
     if (FAILED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) return;
     D3DSURFACE_DESC d;
     bb->GetDesc(&d);
+    BridgeFrameToBB(bb);   // round 13: feed the eye from the frame while the live bb is unwritten
     if (EnsureEyeTargets(d.Width, d.Height, d.MultiSampleType, d.MultiSampleQuality)) {
         HRESULT hr = s_dev->StretchRect(bb, nullptr, s_eyeSurf[eye], nullptr, D3DTEXF_NONE);
         static bool warned;
@@ -330,6 +541,12 @@ void D3D_CaptureEye(int eye) {
             warned = true;
             Log("d3d9: StretchRect back buffer -> eye failed 0x%08lx (format %d, msaa %d)", hr, d.Format, d.MultiSampleType);
         }
+    }
+    // Round 11: non-blocking command-buffer flush after eye 0's copy (event query).
+    if (eye == 0) {
+        if (!s_eyeFlush) s_dev->CreateQuery(D3DQUERYTYPE_EVENT, &s_eyeFlush);
+        if (s_eyeFlush && SUCCEEDED(s_eyeFlush->Issue(D3DISSUE_END)))
+            s_eyeFlush->GetData(nullptr, 0, D3DGETDATA_FLUSH);
     }
     bb->Release();
 }
@@ -575,6 +792,7 @@ void D3D_RegisterMirrorGlass(void* indexBuffer, int firstIndex, int triangles, c
         s_glassJobs.push_back(MirrorGlassJob());
         job = &s_glassJobs.back();
         s_glassJobsByIb[indexBuffer].push_back(s_glassJobs.size() - 1);
+        s_ibDirty = true;
     }
     job->ib = indexBuffer;
     job->first = firstIndex;
@@ -866,6 +1084,7 @@ static void ResetMirrorRegistrations() {
     s_pendingMirrors.clear();
     s_glassJobs.clear();
     s_glassJobsByIb.clear();
+    s_ibDirty = true;
 }
 
 static D3DMATRIX s_mirrorView, s_mirrorProj;
@@ -873,6 +1092,7 @@ static bool s_mirrorEye;
 
 void D3D_BeginMirrorEye(const float* view, const float* proj) {
     s_pendingMirrors.clear();
+    s_ibDirty = true;
     memcpy(&s_mirrorView, view, sizeof(s_mirrorView));
     memcpy(&s_mirrorProj, proj, sizeof(s_mirrorProj));
     s_mirrorEye = true;
@@ -899,6 +1119,7 @@ void D3D_AddMirror(void* indexBuffer, const float* verts, int vertexCount, const
     if (frame && frameCount >= 3) m.frame.assign(frame, frame + frameCount * 5);
     m.drawn = false;
     s_pendingMirrors.push_back(m);
+    s_ibDirty = true;
 }
 
 // Draws one mirror's glass into whatever the game is drawing to now, with its depth buffer.
@@ -954,11 +1175,12 @@ static float s_uiMenuOpen;                // live from the gameplay mod: its F4 
 static const DWORD kWheelStencil = 0x80;
 
 void D3D_RegisterWheelDraw(void* ib, int first) {
-    if (ib) s_wheelDraws[ib].insert((UINT)first);
+    if (ib) { s_wheelDraws[ib].insert((UINT)first); s_ibDirty = true; }
 }
 
 void D3D_BeginWheelEye(bool on, const float seat[12], const float* view, const float* proj) {
     s_wheelDraws.clear();
+    s_ibDirty = true;
     s_wheelEye.active = on && s_uiMenuOpen < 0.5f && s_eyeTex[2] && s_hudValid;
     s_wheelEye.marked = false;
     if (s_wheelEye.ds) s_wheelEye.ds->Release();
@@ -1030,7 +1252,18 @@ void D3D_EndWheelEye() {
     }
     IDirect3DSurface9 *bb = nullptr, *rt = nullptr, *curDs = nullptr;
     D3DSURFACE_DESC b, d;
-    if (FAILED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb || FAILED(bb->GetDesc(&b)) || FAILED(ds->GetDesc(&d)) ||
+    // The panel must land in the surface CaptureEye bridges from: while adaptive bridging runs
+    // (the same condition as BridgeFrameToBB) that is the game's frame RT - a panel drawn into
+    // the live back buffer is overwritten by the frame->bb copy right before the capture, and
+    // the frame is also the stencil/projection space the wheel was marked in. Native keeps the
+    // back buffer (which IS the frame there).
+    if (AdaptiveResizeActive() && s_frameRT) {
+        bb = s_frameRT;
+        bb->AddRef();
+    } else if (FAILED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+        bb = nullptr;
+    }
+    if (!bb || FAILED(bb->GetDesc(&b)) || FAILED(ds->GetDesc(&d)) ||
         d.Width < b.Width || d.Height < b.Height || d.MultiSampleType != b.MultiSampleType) {
         static bool logged;
         if (!logged) {
@@ -1162,6 +1395,7 @@ void D3D_EndMirrorEye(void* rearViewSurface) {
         DrawMirrorGlass(m, false);
     }
     s_pendingMirrors.clear();
+    s_ibDirty = true;
     if (rearViewSurface) MirrorTexture((IDirect3DSurface9*)rearViewSurface);
 }
 
@@ -1461,11 +1695,13 @@ void D3D_BeginDashEye(bool on, const float* view, const float* proj) {
     s_colorTris.clear();
     s_colorTrisByIb.clear();
     s_colorEye = true;
+    s_ibDirty = true;
 }
 
 void D3D_AddDash(void* indexBuffer, const float origin[3], const float right[3], const float up[3], const float toEye[3]) {
     if (!s_dashEye.on || s_dashEye.added || !indexBuffer) return;
     s_dashEye.ib = indexBuffer;
+    s_ibDirty = true;
     memcpy(s_dashEye.origin, origin, 12);
     memcpy(s_dashEye.right, right, 12);
     memcpy(s_dashEye.up, up, 12);
@@ -1485,6 +1721,7 @@ void D3D_AddColorTris(void* indexBuffer, const float* xyz, int triangles, uint32
     c.drawn = false;
     s_colorTris.push_back(std::move(c));
     matching.push_back(s_colorTris.size() - 1);
+    s_ibDirty = true;
 }
 
 // Fixed-function state for our own quads and triangles in the eye: world space, the eye's view and
@@ -1844,7 +2081,13 @@ static void DrawDash(bool depthTest) {
 void D3D_DrawOverlay(const float* xyz, int triangles, uint32_t argb) {
     if (!s_dev || !s_colorEye || triangles <= 0) return;
     IDirect3DSurface9* bb = nullptr;
-    if (FAILED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return;
+    // Same target rule as EndWheelEye/EndDashEye: land in the frame CaptureEye bridges.
+    if (AdaptiveResizeActive() && s_frameRT) {
+        bb = s_frameRT;
+        bb->AddRef();
+    } else if (FAILED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) {
+        return;
+    }
     IDirect3DStateBlock9* saved = SavedStateBlock();
     if (!saved) {
         bb->Release();
@@ -1870,6 +2113,24 @@ void D3D_DrawOverlay(const float* xyz, int triangles, uint32_t argb) {
 static void ResetCustomDriverEye() {
     s_customDriverIb = nullptr;
     s_customDriverDrawn = false;
+    s_ibDirty = true;
+}
+
+static void RefreshIbFlags() {
+    s_ibDirty = false;
+    unsigned f = 0;
+    if (s_curIndices) {
+        if (!s_glassJobsByIb.empty() && s_glassJobsByIb.find(s_curIndices) != s_glassJobsByIb.end()) f |= 1;
+        else {
+            for (const PendingMirror& m : s_pendingMirrors)
+                if (m.ib == s_curIndices) { f |= 1; break; }
+        }
+        if (!s_wheelDraws.empty() && s_wheelDraws.find(s_curIndices) != s_wheelDraws.end()) f |= 2;
+        if (s_curIndices == s_dashEye.ib || s_curIndices == s_customDriverIb ||
+            (!s_colorTrisByIb.empty() && s_colorTrisByIb.find(s_curIndices) != s_colorTrisByIb.end()))
+            f |= 4;
+    }
+    s_ibFlags = f;
 }
 
 static void DrawColorTris(ColorTris& c) {
@@ -1931,8 +2192,16 @@ void D3D_EndDashEye() {
     s_dashEye.ds = nullptr;
     if (!ds) return;
     IDirect3DSurface9* bb = nullptr;
-    if (FAILED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) {
-        if (bb) bb->Release();
+    // Same target rule as EndWheelEye: the dashboard must be part of the frame CaptureEye
+    // bridges - a live-back-buffer draw would be wiped by the frame->bb copy in adaptive mode
+    // (and the frame's depth/stencil is the one the scene used, so the depth fit also matches).
+    if (AdaptiveResizeActive() && s_frameRT) {
+        bb = s_frameRT;
+        bb->AddRef();
+    } else if (FAILED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+        bb = nullptr;
+    }
+    if (!bb) {
         ds->Release();
         return;
     }
@@ -2102,18 +2371,27 @@ static void AutoLayout() {
 
 // In the HUD phase's end, with the HUD in s_eyeSurf[2]: each part into its cell of the dashboard
 // texture, then the HUD cleared from the headset's HUD layer (and the spectator) but the messages.
-static void ComposeDash() {
+static void ComposeDash(bool resolvedHud) {
     bool on = s_dashThisFrame;
     s_dashThisFrame = false;
     s_dashEye.on = false;                        // until the next frame's eyes say so
     s_colorEye = false;
-    if (!on || !s_hudValid || !s_eyeSurf[2] || !EnsureDash()) {
+    auto ensureResolvedHud = [&]() {
+        if (resolvedHud) return s_hudValid;
+        resolvedHud = true;
+        s_hudValid = s_hudRT && s_eyeSurf[2] &&
+                     SUCCEEDED(s_dev->StretchRect(s_hudRT, nullptr, s_eyeSurf[2], nullptr, D3DTEXF_NONE));
+        return s_hudValid;
+    };
+    if (!on || !s_eyeSurf[2] || !EnsureDash()) {
+        ensureResolvedHud();
         s_probePending = false;   // no HUD this frame: the pending read-back would be stale
         return;
     }
     if (s_uiMenuOpen > 0.5f) {
+        ensureResolvedHud();
         s_probePending = false;   // the HUD is on its floating layer: don't read a picture from before
-        if (g_cfg.dashAdjust > 0.5f) OutlineCrops();
+        if (s_hudValid && g_cfg.dashAdjust > 0.5f) OutlineCrops();
         return;
     }
     if (HudComponents_Ready()) {
@@ -2138,14 +2416,31 @@ static void ComposeDash() {
             next[i] = {true, x/(float)kAtlasW, y/(float)kAtlasH, (x+512)/(float)kAtlasW, (y+512)/(float)kAtlasH,
                        {hud[0], hud[1], hud[2], hud[3]}};
         }
-        IDirect3DSurface9* remaining = HudComponents_Remaining();
-        if (copied && copiedCount && remaining && SUCCEEDED(s_dev->StretchRect(remaining, nullptr, s_eyeSurf[2], nullptr, D3DTEXF_NONE))) {
-            for (int i = 0; i < DASH_EL_COUNT; i++)
-                if (next[i].ok) {
-                    DashBox d = {PictureX(i, next[i].hud[0]), next[i].hud[1],
-                                 PictureX(i, next[i].hud[2]), next[i].hud[3], 0, true};
-                    ClearHudRect(HudRect(d));
+        bool hasRem = HudComponents_HasRemaining();
+        IDirect3DSurface9* remaining = hasRem ? HudComponents_Remaining() : nullptr;
+        bool hudDone = false;
+        if (copied && copiedCount) {
+            if (!hasRem) {
+                // Every HUD element went to the in-car dashboard: no floating HUD pixels exist.
+                if (s_dumpRequested > 0) {
+                    s_dev->ColorFill(s_eyeSurf[2], nullptr, 0);
+                    s_hudValid = true;
+                } else {
+                    s_hudValid = false;
                 }
+                hudDone = true;
+            } else if (remaining && SUCCEEDED(s_dev->StretchRect(remaining, nullptr, s_eyeSurf[2], nullptr, D3DTEXF_NONE))) {
+                for (int i = 0; i < DASH_EL_COUNT; i++)
+                    if (next[i].ok) {
+                        DashBox d = {PictureX(i, next[i].hud[0]), next[i].hud[1],
+                                     PictureX(i, next[i].hud[2]), next[i].hud[3], 0, true};
+                        ClearHudRect(HudRect(d));
+                    }
+                s_hudValid = true;
+                hudDone = true;
+            }
+        }
+        if (hudDone) {
             std::swap(s_dashTex, s_dashStageTex);
             std::swap(s_dashSurf, s_dashStageSurf);
             memcpy(s_el, next, sizeof(s_el));
@@ -2153,6 +2448,7 @@ static void ComposeDash() {
             return;
         }
     }
+    if (!ensureResolvedHud()) return;
     ProbeHud();
     s_dev->ColorFill(s_dashStageSurf, nullptr, D3DCOLOR_ARGB(0, 0, 0, 0));
     DashEl next[DASH_EL_COUNT] = {};
@@ -2297,12 +2593,16 @@ void D3D_BeginHudPhase() {
     }
     HRESULT hr = s_dev->SetRenderTarget(0, s_hudRT);
     if (SUCCEEDED(hr)) hr = s_dev->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(0, 0, 0, 0), 1.0f, 0);
-    if (SUCCEEDED(hr)) hr = s_dev->SetRenderTarget(0, cur == bb ? s_hudRT : cur);
+    // Round 13: after an adaptive step the game's target is its RETIRED back buffer, not the live
+    // one - intercept both, or the HUD lands in the world frame and the VR HUD layer stays empty.
+    bool intercept = (cur == bb || IsRetiredBB(cur));
+    if (SUCCEEDED(hr)) hr = s_dev->SetRenderTarget(0, intercept ? s_hudRT : cur);
     if (FAILED(hr)) {
         s_dev->SetRenderTarget(0, cur);
         cancel();
         return;
     }
+    if (intercept && cur) { s_hudPrevRT = cur; cur->AddRef(); }   // restored at phase end
     if (cur) cur->Release();
     s_dev->SetViewport(&vp);
     s_dev->SetRenderState(D3DRS_COLORWRITEENABLE, HudColorWrite(s_hudColorWrite));
@@ -2315,9 +2615,16 @@ void D3D_BeginHudPhase() {
 
 static void EndHudPhase() {
     s_hudValid = false;
-    if (s_frameRT) s_frameRT->Release();
-    if (s_frameDS) s_frameDS->Release();
-    s_frameRT = s_frameDS = nullptr;
+    // Round 8: DumpEyes runs AFTER EndHudPhase in OnPresent, and the "frame" dump can only read
+    // this surface - release it only when no dump is pending; the dump block below frees it right
+    // after DumpEyes, and D3D_BeginEyes releases again next frame as a backstop.
+    // Round 13 (Codex P2, P3): the hudProbe auto-capture calls DumpEyes WITHOUT s_dumpRequested,
+    // so with hudProbe on the frame surfaces must survive to OnPresent too.
+    if (s_dumpRequested <= 0 && !g_cfg.hudProbe) {
+        if (s_frameRT) s_frameRT->Release();
+        if (s_frameDS) s_frameDS->Release();
+        s_frameRT = s_frameDS = nullptr;
+    }
     s_skipPostPass = false;
     if (!s_hudPhase) {
         RestoreHudState();
@@ -2338,13 +2645,20 @@ static void EndHudPhase() {
     RestoreHudState();
     IDirect3DSurface9* cur = nullptr;
     s_dev->GetRenderTarget(0, &cur);
-    if (cur == s_hudRT && s_backBuffer) s_dev->SetRenderTarget(0, s_backBuffer);
+    // Round 13: restore whatever the phase interrupted - the live bb before a step, the game's
+    // retired bb after one (restoring the live buffer here would hand the next BeginEyes capture
+    // the wrong surface).
+    if (cur == s_hudRT) {
+        IDirect3DSurface9* back = s_hudPrevRT ? s_hudPrevRT : s_backBuffer;
+        if (back) s_dev->SetRenderTarget(0, back);
+    }
     if (cur) cur->Release();
-    if (s_hudRT && s_eyeSurf[2])
+    bool directHud = s_dashThisFrame && s_uiMenuOpen <= 0.5f && HudComponents_Ready();
+    if (!directHud && s_hudRT && s_eyeSurf[2])
         s_hudValid = SUCCEEDED(s_dev->StretchRect(s_hudRT, nullptr, s_eyeSurf[2], nullptr, D3DTEXF_NONE));
-    ComposeDash();
-    if (s_hudValid && s_hudInEyes < 2 && Spectator_Mode() == SpectatorMode::Eye)
-        Spectator_BlendFullscreen(s_dev, s_eyeTex[2], s_eyeW, s_eyeH, nullptr, true);
+    ComposeDash(!directHud);
+    if (s_hudPrevRT) s_hudPrevRT->Release();
+    s_hudPrevRT = nullptr;
     if (s_backBuffer) s_backBuffer->Release();
     s_backBuffer = nullptr;
 }
@@ -2555,6 +2869,8 @@ static void ProfFrame(bool stereo) {
 static void ReleaseFence() {
     if (s_fence) s_fence->Release();
     s_fence = nullptr;
+    if (s_eyeFlush) s_eyeFlush->Release();
+    s_eyeFlush = nullptr;
 }
 
 static bool FailGpuWait(HRESULT hr, const char* stage) {
@@ -2617,51 +2933,233 @@ static void RaiseRenderPriority() {
         timer ? "1 ms" : "unchanged");
 }
 
+// The A8R8G8B8 conversion target of the dump fallback (round 7). DEFAULT pool: must be released
+// before every D3D9 Reset or the Reset fails on an outstanding resource (Codex P2).
+static IDirect3DSurface9* s_dumpConvRT = nullptr;
+static UINT s_dumpConvW, s_dumpConvH;
+static void ReleaseDumpConv() {
+    if (s_dumpConvRT) { s_dumpConvRT->Release(); s_dumpConvRT = nullptr; }
+}
+
+// The readback half of a dump: system-memory copy + BMP. On failure returns false with the failing
+// stage and HRESULT for the caller to log (round 7: dumps used to fail silently).
+static bool DumpReadback(IDirect3DSurface9* source, const D3DSURFACE_DESC& d, const char* name,
+                         const char** stage, HRESULT* hr) {
+    // Only plain 32-bit integer formats can be written as a 32-bpp BMP directly; float/64-bit
+    // surfaces must go through the conversion fallback or the file would be truncated garbage
+    // (Codex P2).
+    if (d.Format != D3DFMT_A8R8G8B8 && d.Format != D3DFMT_X8R8G8B8) {
+        *stage = "format-not-32bpp";
+        *hr = D3DERR_INVALIDCALL;
+        return false;
+    }
+    IDirect3DSurface9* sys = nullptr;
+    *stage = "CreateOffscreenPlainSurface";
+    *hr = s_dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &sys, nullptr);
+    if (FAILED(*hr) || !sys) return false;
+    *stage = "GetRenderTargetData";
+    *hr = s_dev->GetRenderTargetData(source, sys);
+    if (FAILED(*hr)) { sys->Release(); return false; }
+    D3DLOCKED_RECT lr;
+    *stage = "LockRect";
+    *hr = sys->LockRect(&lr, nullptr, D3DLOCK_READONLY);
+    if (FAILED(*hr)) { sys->Release(); return false; }
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "%svr_dump_%03d_%s.bmp", GameDir(), s_dumpIndex, name);
+    *stage = "fopen";
+    *hr = E_FAIL;
+    FILE* f = fopen(path, "wb");
+    if (f) {
+        BITMAPFILEHEADER fh = {};
+        BITMAPINFOHEADER ih = {};
+        ih.biSize = sizeof(ih);
+        ih.biWidth = d.Width;
+        ih.biHeight = -(LONG)d.Height;
+        ih.biPlanes = 1;
+        ih.biBitCount = 32;
+        fh.bfType = 0x4D42;
+        fh.bfOffBits = sizeof(fh) + sizeof(ih);
+        fh.bfSize = fh.bfOffBits + d.Width * d.Height * 4;
+        fwrite(&fh, sizeof(fh), 1, f);
+        fwrite(&ih, sizeof(ih), 1, f);
+        for (UINT y = 0; y < d.Height; y++) fwrite((char*)lr.pBits + y * lr.Pitch, 4, d.Width, f);
+        fclose(f);
+        Log("d3d9: wrote %s", path);
+        *hr = S_OK;
+        sys->UnlockRect();
+        sys->Release();
+        return true;
+    }
+    sys->UnlockRect();
+    sys->Release();
+    return false;
+}
+
 static void DumpSurface(IDirect3DSurface9* source, const char* name) {
-    if (!source) return;
+    if (!source) {
+        // Round 8: a silent skip hid the missing "frame" dump for whole rounds - name it.
+        Log("d3d9: dump %s: source surface is null - skipped", name);
+        return;
+    }
     D3DSURFACE_DESC d;
-    if (FAILED(source->GetDesc(&d))) return;
-    IDirect3DSurface9 *resolved = nullptr, *sys = nullptr;
+    if (FAILED(source->GetDesc(&d))) {
+        Log("d3d9: dump %s: GetDesc failed", name);
+        return;
+    }
+    IDirect3DSurface9* resolved = nullptr;
     if (d.MultiSampleType != D3DMULTISAMPLE_NONE) {
-        if (FAILED(s_dev->CreateRenderTarget(d.Width, d.Height, d.Format, D3DMULTISAMPLE_NONE, 0, FALSE, &resolved, nullptr))) return;
+        HRESULT hr = s_dev->CreateRenderTarget(d.Width, d.Height, d.Format, D3DMULTISAMPLE_NONE, 0, FALSE, &resolved, nullptr);
+        if (FAILED(hr)) {
+            Log("d3d9: dump %s: MSAA resolve CreateRenderTarget failed hr=0x%08lx fmt=%d", name, hr, (int)d.Format);
+            return;
+        }
         if (FAILED(s_dev->StretchRect(source, nullptr, resolved, nullptr, D3DTEXF_NONE))) {
+            Log("d3d9: dump %s: MSAA resolve StretchRect failed fmt=%d", name, (int)d.Format);
             resolved->Release();
             return;
         }
         source = resolved;
     }
-    if (SUCCEEDED(s_dev->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &sys, nullptr))) {
-        D3DLOCKED_RECT lr;
-        if (SUCCEEDED(s_dev->GetRenderTargetData(source, sys)) && SUCCEEDED(sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) {
-            char path[MAX_PATH];
-            snprintf(path, sizeof(path), "%svr_dump_%03d_%s.bmp", GameDir(), s_dumpIndex, name);
-            FILE* f = fopen(path, "wb");
-            if (f) {
-                BITMAPFILEHEADER fh = {};
-                BITMAPINFOHEADER ih = {};
-                ih.biSize = sizeof(ih);
-                ih.biWidth = d.Width;
-                ih.biHeight = -(LONG)d.Height;
-                ih.biPlanes = 1;
-                ih.biBitCount = 32;
-                fh.bfType = 0x4D42;
-                fh.bfOffBits = sizeof(fh) + sizeof(ih);
-                fh.bfSize = fh.bfOffBits + d.Width * d.Height * 4;
-                fwrite(&fh, sizeof(fh), 1, f);
-                fwrite(&ih, sizeof(ih), 1, f);
-                for (UINT y = 0; y < d.Height; y++) fwrite((char*)lr.pBits + y * lr.Pitch, 4, d.Width, f);
-                fclose(f);
-                Log("d3d9: wrote %s", path);
-            }
-            sys->UnlockRect();
-        }
-        sys->Release();
+    const char* stage = nullptr;
+    HRESULT hr = S_OK;
+    if (DumpReadback(source, d, name, &stage, &hr)) {
+        if (resolved) resolved->Release();
+        return;
     }
+    // Fallback for formats this driver cannot read back (float targets such as the widescreen
+    // fix's A16B16G16R16F frame buffer): copy through a fixed-function blit into an A8R8G8B8
+    // target, then read that back like any other dump.
+    Log("d3d9: dump %s: %s failed hr=0x%08lx fmt=%d - trying the format fallback", name, stage, hr, (int)d.Format);
+    IDirect3DBaseTexture9* btex = nullptr;
+    IDirect3DTexture9* tmpTex = nullptr;
+    if (FAILED(source->GetContainer(__uuidof(IDirect3DTexture9), (void**)&btex)) || !btex) {
+        // Standalone targets (and MSAA-resolved copies) have no texture container: stage the
+        // source into a temporary texture of the same format first (Codex P2).
+        // Render-target usage: StretchRect cannot copy into an ordinary texture surface (Codex P2).
+        if (FAILED(s_dev->CreateTexture(d.Width, d.Height, 1, D3DUSAGE_RENDERTARGET, d.Format, D3DPOOL_DEFAULT, &tmpTex, nullptr))) {
+            Log("d3d9: dump %s: no texture container and CreateTexture(fmt=%d) failed", name, (int)d.Format);
+            if (resolved) resolved->Release();
+            return;
+        }
+        IDirect3DSurface9* lvl = nullptr;
+        if (FAILED(tmpTex->GetSurfaceLevel(0, &lvl)) || !lvl ||
+            FAILED(s_dev->StretchRect(source, nullptr, lvl, nullptr, D3DTEXF_NONE))) {
+            Log("d3d9: dump %s: staging copy into a texture failed (fmt=%d)", name, (int)d.Format);
+            if (lvl) lvl->Release();
+            tmpTex->Release();
+            if (resolved) resolved->Release();
+            return;
+        }
+        lvl->Release();
+        btex = tmpTex;   // released together with a container texture below
+    }
+    if (!s_dumpConvRT || s_dumpConvW != d.Width || s_dumpConvH != d.Height) {
+        ReleaseDumpConv();
+        if (FAILED(s_dev->CreateRenderTarget(d.Width, d.Height, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &s_dumpConvRT, nullptr))) {
+            Log("d3d9: dump %s: fallback CreateRenderTarget(A8R8G8B8) failed", name);
+            btex->Release();
+            if (resolved) resolved->Release();
+            return;
+        }
+        s_dumpConvW = d.Width;
+        s_dumpConvH = d.Height;
+    }
+    // State blocks do not cover the render target or the viewport - save those by hand.
+    IDirect3DSurface9* prevRT = nullptr;
+    IDirect3DSurface9* prevDS = nullptr;
+    D3DVIEWPORT9 prevVP = {};
+    s_dev->GetRenderTarget(0, &prevRT);
+    s_dev->GetDepthStencilSurface(&prevDS);
+    s_dev->GetViewport(&prevVP);
+    IDirect3DStateBlock9* sb = nullptr;
+    s_dev->CreateStateBlock(D3DSBT_ALL, &sb);   // captures the current state for Apply below
+    if (!sb) {
+        Log("d3d9: dump %s: fallback CreateStateBlock failed - not touching game state", name);
+        btex->Release();
+        if (resolved) resolved->Release();
+        if (prevRT) prevRT->Release();   // no state was touched - only drop the acquired refs
+        if (prevDS) prevDS->Release();   // (Codex P2: retained DEFAULT-pool surfaces would fail
+        return;                          // a later Reset; either can be null)
+    }
+    s_dev->SetRenderTarget(0, s_dumpConvRT);
+    s_dev->SetDepthStencilSurface(nullptr);
+    s_dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0x00000000, 1.0f, 0);
+    D3DVIEWPORT9 vp = {0, 0, d.Width, d.Height, 0.0f, 1.0f};
+    s_dev->SetViewport(&vp);
+    s_dev->SetTexture(0, btex);
+    s_dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    s_dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    s_dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    s_dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    s_dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    s_dev->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    s_dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    s_dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    s_dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    s_dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);   // a leftover scissor would clip the quad (Codex P2)
+    s_dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);     // the game's alpha test would punch
+    s_dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);     // black holes into the quad (Codex P2)
+    s_dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    s_dev->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
+                                                  D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA);
+                                                                             // same leftover-mask
+                                                                             // hazard as the bridge
+    s_dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+    s_dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+    s_dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+    s_dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+    s_dev->SetVertexShader(nullptr);   // FVF only takes effect with no bound shader (Codex P2);
+    s_dev->SetPixelShader(nullptr);    // the state block restores the game's shaders after
+    s_dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);  // the game's
+    s_dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);                        // stage-0
+    s_dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);                                     // transform
+                                                             // would corrupt the quad's UVs
+    struct DumpV { float x, y, z, rhw, u, v; };
+    DumpV q[4] = {
+        {-0.5f, -0.5f, 0.0f, 1.0f, 0.0f, 0.0f},
+        {(float)d.Width - 0.5f, -0.5f, 0.0f, 1.0f, 1.0f, 0.0f},
+        {-0.5f, (float)d.Height - 0.5f, 0.0f, 1.0f, 0.0f, 1.0f},
+        {(float)d.Width - 0.5f, (float)d.Height - 0.5f, 0.0f, 1.0f, 1.0f, 1.0f},
+    };
+    // Draws are only legal inside a scene; the dump runs between the game's EndScene and Present
+    // (Codex P2). BeginScene fails if a scene is already active, in which case the draw below is
+    // legal anyway - so only pair it on success.
+    HRESULT bs = s_dev->BeginScene();
+    HRESULT dr = s_dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(DumpV));
+    if (SUCCEEDED(bs)) s_dev->EndScene();
+    btex->Release();
+    if (FAILED(dr)) {
+        // Do NOT read the cleared target back - that would write a valid-looking black BMP and
+        // hide the conversion failure (Codex P2).
+        Log("d3d9: dump %s: fallback draw failed hr=0x%08lx (BeginScene hr=0x%08lx) - no dump", name, dr, bs);
+        if (sb) { sb->Apply(); sb->Release(); }   // restore the game's states before leaving
+        if (prevRT) { s_dev->SetRenderTarget(0, prevRT); prevRT->Release(); }
+        s_dev->SetDepthStencilSurface(prevDS);
+        if (prevDS) prevDS->Release();
+        s_dev->SetViewport(&prevVP);
+        if (resolved) resolved->Release();
+        return;   // (prevRT/prevDS are null-checked: no depth-stencil may be bound)
+    }
+    if (sb) { sb->Apply(); sb->Release(); }
+    if (prevRT) { s_dev->SetRenderTarget(0, prevRT); prevRT->Release(); }
+    s_dev->SetDepthStencilSurface(prevDS);
+    if (prevDS) prevDS->Release();
+    s_dev->SetViewport(&prevVP);
+    D3DSURFACE_DESC cd;
+    if (SUCCEEDED(s_dumpConvRT->GetDesc(&cd)) && DumpReadback(s_dumpConvRT, cd, name, &stage, &hr)) {
+        if (resolved) resolved->Release();
+        return;
+    }
+    Log("d3d9: dump %s: fallback readback %s failed hr=0x%08lx", name, stage ? stage : "?", hr);
     if (resolved) resolved->Release();
 }
 
 static void DumpEyes() {
     for (int i = 0; i < 3; i++) DumpSurface(s_eyeSurf[i], i == 0 ? "left" : i == 1 ? "right" : "hud");
+    // [VR] Round 6: the game's frame buffer next to the eyes - if the frame is tiled too the
+    // corruption is in the game's own composite; if it is clean the eyes' copy source (the live
+    // back buffer) is being written by something our probes cannot see.
+    DumpSurface(s_frameRT, "frame");
     // ComposeDash clears the submitted HUD layer. Keep its source and the assembled display too.
     DumpSurface(s_hudRT, "hud_raw");
     DumpSurface(s_dashSurf, "dash");
@@ -2879,6 +3377,34 @@ static HWND s_wnd;
 static UINT s_bbW, s_bbH;
 static void FitWindow(HWND wnd, UINT w, UINT h);
 
+// True only while the live back buffer differs from the size the game believes it has (an adaptive
+// step is in effect) - exactly when a stale game-side rect can exist.
+static bool AdaptiveResizeActive() {
+    return s_gameBBW && s_bbW && s_bbW != s_gameBBW;
+}
+
+// [VR] Round 5: retire the live back buffer, remembering it by pointer VALUE only (no AddRef - an
+// outstanding reference would make the next D3D9 Reset fail). Any probe that sees a draw or blit
+// onto this surface = the game still compositing into the pre-step back buffer = the missing path.
+static void RetireBackBuffer()
+{
+    if (!s_bbSurface) return;
+    D3DSURFACE_DESC d;
+    if (FAILED(s_bbSurface->GetDesc(&d))) { s_bbSurface->Release(); s_bbSurface = nullptr; return; }
+    s_prevBBW = d.Width; s_prevBBH = d.Height;
+    // Round 16/17 (Codex P2): record the surface being retired while it is still ALIVE, so the
+    // descriptor used for later validation is real; a second step must not lose the surface the
+    // game may still draw into. Same-address records are replaced (that evicts a stale one).
+    RetiredBB rec = { s_bbSurface, d.Width, d.Height, (DWORD)d.Format };
+    bool replaced = false;
+    for (size_t i = 0; i < s_retiredBB.size(); i++) {
+        if (s_retiredBB[i].addr == s_bbSurface) { s_retiredBB[i] = rec; replaced = true; break; }
+    }
+    if (!replaced) s_retiredBB.push_back(rec);   // round 17: no cache pressure - kept until unused
+    s_bbSurface->Release();
+    s_bbSurface = nullptr;
+}
+
 // --- the gameplay mod's overlay (its telemetry panel) --------------------------------------------
 // Drawn here rather than with the HUD: in the headset the in-car display takes its crops of the HUD
 // at the end of the HUD phase and clears the HUD layer (ComposeDash), so a panel drawn with the HUD
@@ -2942,6 +3468,15 @@ static void DrawOverlayOnBackBuffer() {
 
 static void OnPresent() {
     RaiseRenderPriority();
+    // Round 13: restore the live back buffer before anything reads it (the flat window at Present)
+    // - after an adaptive step nobody else writes it.
+    if (s_dev) {
+        IDirect3DSurface9* rbb = nullptr;
+        if (SUCCEEDED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &rbb))) {
+            BridgeFrameToBB(rbb);
+            rbb->Release();
+        }
+    }
     if (KeyPressed(g_cfg.keySpectator)) {
         Spectator_CycleMode();
         FitWindow(s_wnd, s_bbW, s_bbH);
@@ -2967,12 +3502,13 @@ static void OnPresent() {
 
     if (s_xr) {
         bool stereo = Game_StereoThisFrame();
+        IDirect3DTexture9* desktopHud = s_eyeTex[2];   // the broadcast renderer's HUD source (P2: may be the unblended snapshot)
         auto drawSpectator = [&](IDirect3DTexture9* overlay) {
             if (!s_eyeOk || Spectator_Mode() == SpectatorMode::Eye) return;
             SpectatorFrame sf = {};
             sf.eye[0] = s_eyeTex[0];
             sf.eye[1] = s_eyeTex[1];
-            sf.hud = stereo && s_hudValid && s_hudInEyes < 2 ? s_eyeTex[2] : nullptr;
+            sf.hud = stereo && s_hudValid && s_hudInEyes < 2 ? desktopHud : nullptr;
             sf.overlay = overlay;
             D3DSURFACE_DESC overlayDesc = {};
             if (overlay && SUCCEEDED(overlay->GetLevelDesc(0,&overlayDesc)) && overlayDesc.Height)
@@ -2998,16 +3534,44 @@ static void OnPresent() {
 
         if (stereo) {
             EndHudPhase();
+            if (!s_hudValid && s_eyeSurf[2] && s_overlayDraw && s_overlayShown()) {
+                s_dev->ColorFill(s_eyeSurf[2], nullptr, 0);
+                s_hudValid = true;
+            }
             bool overlay = s_hudValid && DrawModOverlayLayer();
             D3DSURFACE_DESC overlayDesc = {}; if (overlay) s_modOverlayTex->GetLevelDesc(0,&overlayDesc);
             float overlayAspect = overlay && overlayDesc.Height ? (float)overlayDesc.Width/overlayDesc.Height : 4.0f/3.0f;
-            if (Spectator_Mode() == SpectatorMode::Smooth && g_cfg.spectatorPreset > 0) {
-                drawSpectator(overlay ? s_modOverlayTex : nullptr);
-                if (overlay) Spectator_BlendFullscreen(s_dev, s_modOverlayTex, s_eyeW, s_eyeH, s_eyeSurf[2], true, overlayAspect, 4.0f/3.0f);
-            } else {
-                if (overlay) Spectator_BlendFullscreen(s_dev, s_modOverlayTex, s_eyeW, s_eyeH, s_eyeSurf[2], true, overlayAspect, 4.0f/3.0f);
-                drawSpectator(nullptr);
+            // P2: the broadcast desktop renderer must see the HUD layer unblended - the mod
+            // overlay keeps its own desktop-shaped, native-aspect layer there (panelAspect).
+            // Snapshot eye2 before the bake below; only the XR handoff needs the blended layer.
+            if (overlay && s_eyeTex[2] && s_hudInEyes < 2 &&
+                Spectator_Mode() == SpectatorMode::Smooth && g_cfg.spectatorPreset > 0) {
+                D3DSURFACE_DESC hd = {};
+                if (SUCCEEDED(s_eyeTex[2]->GetLevelDesc(0, &hd))) {
+                    bool need = !s_hudLayerCopy;
+                    if (s_hudLayerCopy) {
+                        D3DSURFACE_DESC cd = {};
+                        s_hudLayerCopy->GetLevelDesc(0, &cd);
+                        need = cd.Width != hd.Width || cd.Height != hd.Height || cd.Format != hd.Format;
+                    }
+                    if (need) {
+                        if (s_hudLayerCopy) { s_hudLayerCopy->Release(); s_hudLayerCopy = nullptr; }
+                        s_dev->CreateTexture(hd.Width, hd.Height, 1, D3DUSAGE_RENDERTARGET, hd.Format,
+                                            D3DPOOL_DEFAULT, &s_hudLayerCopy, nullptr);
+                    }
+                    if (s_hudLayerCopy) {
+                        IDirect3DSurface9 *src = nullptr, *dst = nullptr;
+                        if (SUCCEEDED(s_eyeTex[2]->GetSurfaceLevel(0, &src)) &&
+                            SUCCEEDED(s_hudLayerCopy->GetSurfaceLevel(0, &dst))) {
+                            if (SUCCEEDED(s_dev->StretchRect(src, nullptr, dst, nullptr, D3DTEXF_NONE)))
+                                desktopHud = s_hudLayerCopy;
+                        }
+                        if (src) src->Release();
+                        if (dst) dst->Release();
+                    }
+                }
             }
+            if (overlay) Spectator_BlendFullscreen(s_dev, s_modOverlayTex, s_eyeW, s_eyeH, s_eyeSurf[2], true, overlayAspect, 4.0f/3.0f);
             double t0 = D3D_ProfNow();
             Trace_BeforeGpuWait();
             bool gpuReady = WaitForGpu(s_dev);
@@ -3022,6 +3586,20 @@ static void OnPresent() {
                         gpuReady && s_hudValid && s_hudInEyes < 2);
             D3D_ProfAdd(PROF_GPUWAIT, t1 - t0);
             D3D_ProfAdd(PROF_SUBMIT, D3D_ProfNow() - t1);
+            // Desktop spectator rendering runs AFTER the headset handoff so WaitForGpu never waits
+            // on the desktop window.
+            if (Spectator_Mode() == SpectatorMode::Eye) {
+                if (s_hudValid && s_hudInEyes < 2)
+                    Spectator_BlendFullscreen(s_dev, s_eyeTex[2], s_eyeW, s_eyeH, nullptr, true);
+            } else if (Spectator_Mode() == SpectatorMode::Smooth && g_cfg.spectatorPreset > 0) {
+                // P2: desktopHud is the unblended snapshot when one was taken, so the overlay
+                // returns to its own native-aspect layer exactly once; if the snapshot failed
+                // (eye2 would carry a blended copy) the overlay stays suppressed - never twice.
+                bool hudHasOverlay = overlay && desktopHud == s_eyeTex[2] && s_hudValid && s_hudInEyes < 2;
+                drawSpectator((overlay && !hudHasOverlay) ? s_modOverlayTex : nullptr);
+            } else {
+                drawSpectator(nullptr);
+            }
         } else if (Xr_BeginFrame()) {
             // Menus, movies, loading screens: show the flat frame on a virtual screen.
             bool broadcast=Spectator_Mode()==SpectatorMode::Smooth && g_cfg.spectatorPreset>0;
@@ -3040,6 +3618,9 @@ static void OnPresent() {
         if (s_dumpRequested > 0) {
             s_dumpRequested--;
             DumpEyes();
+            // Round 8: the frame surfaces EndHudPhase kept alive for the dump die with it.
+            if (s_frameRT) { s_frameRT->Release(); s_frameRT = nullptr; }
+            if (s_frameDS) { s_frameDS->Release(); s_frameDS = nullptr; }
         }
     } else {
         DrawOverlayOnBackBuffer();
@@ -3062,6 +3643,116 @@ static void ConvertPool(D3DPOOL& pool, DWORD& usage, bool texture) {
 // Device wrapper. d3d9 rewrites its per-device vtable (e.g. around Reset), so
 // in-place vtable patches don't stick; the game gets this forwarding object instead.
 // ---------------------------------------------------------------------------
+// Round 10: the widescreen fix takes the RAW swapchain from GetSwapChain(0) - its GetDevice is
+// the one escape that hands out a raw device (d3d9 has no IDirect3DDevice9::GetDevice, and QI
+// for the device IID returns this wrapper), so whatever it does on that path runs outside this
+// wrapper. Wrap it: forward everything unchanged (identity-preserving cache) and still hand out
+// the raw device - behaviour stays identical.
+class SwapChainWrap : public IDirect3DSwapChain9Ex {
+    IDirect3DSwapChain9* raw;
+    IDirect3DSwapChain9Ex* rawEx = nullptr;   // null on a non-Ex chain (Codex P2: Ex identity)
+    ULONG refs = 1;
+public:
+    explicit SwapChainWrap(IDirect3DSwapChain9* r) : raw(r) {
+        if (raw) {
+            raw->AddRef();
+            raw->QueryInterface(__uuidof(IDirect3DSwapChain9Ex), (void**)&rawEx);
+        }
+    }
+    ~SwapChainWrap() {
+        if (rawEx) rawEx->Release();
+        if (raw) raw->Release();
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDirect3DSwapChain9)) {
+            *out = this;
+            AddRef();
+            return S_OK;
+        }
+        if (riid == __uuidof(IDirect3DSwapChain9Ex)) {   // the Ex view must be THIS object or
+            if (!rawEx) return E_NOINTERFACE;            // IUnknown identity splits (Codex P2)
+            *out = this;
+            AddRef();
+            return S_OK;
+        }
+        return raw->QueryInterface(riid, out);
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --refs;
+        if (!r) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Present(const RECT* s, const RECT* d, HWND w, const RGNDATA* dirty,
+                                     DWORD flags) override {
+        return raw->Present(s, d, w, dirty, flags);
+    }
+    HRESULT STDMETHODCALLTYPE GetFrontBufferData(IDirect3DSurface9* dest) override {
+        return raw->GetFrontBufferData(dest);
+    }
+    HRESULT STDMETHODCALLTYPE GetBackBuffer(UINT i, D3DBACKBUFFER_TYPE t, IDirect3DSurface9** out) override {
+        HRESULT hr = raw->GetBackBuffer(i, t, out);
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE GetRasterStatus(D3DRASTER_STATUS* p) override {
+        return raw->GetRasterStatus(p);
+    }
+    HRESULT STDMETHODCALLTYPE GetDisplayMode(D3DDISPLAYMODE* p) override {
+        return raw->GetDisplayMode(p);
+    }
+    HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9** out) override {
+        HRESULT hr = raw->GetDevice(out);
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE GetPresentParameters(D3DPRESENT_PARAMETERS* p) override {
+        return raw->GetPresentParameters(p);
+    }
+    // IDirect3DSwapChain9Ex additions - exactly these three, no PresentEx on the chain (Wine and
+    // mingw-w64 d3d9.h agree; PresentEx lives on the device only). rawEx guards the non-Ex chain.
+    HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* p) override {
+        return rawEx ? rawEx->GetLastPresentCount(p) : D3DERR_INVALIDCALL;
+    }
+    HRESULT STDMETHODCALLTYPE GetPresentStats(D3DPRESENTSTATS* p) override {
+        return rawEx ? rawEx->GetPresentStats(p) : D3DERR_INVALIDCALL;
+    }
+    HRESULT STDMETHODCALLTYPE GetDisplayModeEx(D3DDISPLAYMODEEX* p, D3DDISPLAYROTATION* rot) override {
+        return rawEx ? rawEx->GetDisplayModeEx(p, rot) : D3DERR_INVALIDCALL;
+    }
+};
+
+// One wrapper per raw swapchain, kept for the session: repeated GetSwapChain lookups must return
+// the SAME COM object or identity comparisons (QI for IUnknown) break in clients that cache chains
+// (Codex P2). Consumes one reference on r; returns an object carrying one reference for the caller.
+static SwapChainWrap* s_scWrapW[8];
+static IDirect3DSwapChain9* s_scWrapRaw[8];
+static int s_scWrapN;
+// D3D9 wants swap chains released before a Reset: drop the cache's baseline references so wrappers
+// nobody holds die with their raw chain (Codex P2).
+static void ReleaseSwapChainCache() {
+    for (int i = 0; i < s_scWrapN; i++) {
+        if (s_scWrapW[i]) s_scWrapW[i]->Release();
+        s_scWrapW[i] = nullptr;
+        s_scWrapRaw[i] = nullptr;
+    }
+    s_scWrapN = 0;
+}
+static IDirect3DSwapChain9* WrapSwapChain(IDirect3DSwapChain9* r) {
+    for (int i = 0; i < s_scWrapN; i++)
+        if (s_scWrapRaw[i] == r) {
+            s_scWrapW[i]->AddRef();   // handout reference
+            r->Release();             // the wrap kept its own raw reference at creation
+            return s_scWrapW[i];
+        }
+    if (s_scWrapN >= 8) return r;   // table full: hand out raw with the caller's reference intact
+    SwapChainWrap* w = new SwapChainWrap(r);   // ctor AddRefs raw (the table's baseline)
+    s_scWrapRaw[s_scWrapN] = r;
+    s_scWrapW[s_scWrapN] = w;
+    s_scWrapN++;
+    w->AddRef();   // handout reference; the baseline keeps the wrap alive for the session
+    r->Release();
+    return w;
+}
+
 class DeviceWrap : public DeviceWrapBase {
     ULONG refs = 1;
 
@@ -3081,11 +3772,13 @@ public:
         ULONG r = --refs;
         if (r == 0) {
             Log("d3d9: device released");
-            EndHudPhase();
+            ReleaseSwapChainCache();   // [VR] Round 10: no wrap may outlive the device (Codex P2)
+                EndHudPhase();
             ReleaseEyeTargets();
             ResetMirrorRegistrations();
             ReleaseDeviceResources(true);
-            if (s_bbSurface) { s_bbSurface->Release(); s_bbSurface = nullptr; }
+            RetireBackBuffer();   // [VR] Round 5: records it as retired (value only) before dropping our ref
+            ReleaseDumpConv();    // [VR] Round 7: DEFAULT-pool, would fail the next Reset (Codex P2)
             real->Release();
             s_dev = nullptr;
             s_wrap = nullptr;
@@ -3095,6 +3788,7 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE Reset(D3DPRESENT_PARAMETERS* pp) override {
+        ReleaseSwapChainCache();   // [VR] Round 10: chains must not outlive Reset (Codex P2)
         EndHudPhase();
         ReleaseEyeTargets();
         ResetMirrorRegistrations();
@@ -3102,7 +3796,8 @@ public:
         AdjustPresentParams(pp);
         // Codex P1: D3D9 rejects Reset while any back-buffer surface reference is outstanding, so release
         // our retained surface before the call; it is re-acquired below on success.
-        if (s_bbSurface) { s_bbSurface->Release(); s_bbSurface = nullptr; }
+        RetireBackBuffer();   // [VR] Round 5: records the PRE-STEP surface as retired (value only)
+        ReleaseDumpConv();    // [VR] Round 7: DEFAULT-pool, would fail this Reset (Codex P2)
         HRESULT hr = real->Reset(pp);
         Log("d3d9: Reset -> 0x%08lx", hr);
         if (SUCCEEDED(hr)) {
@@ -3132,41 +3827,85 @@ public:
     // step they no longer line up with the smaller buffer and the eye image comes out tiled/offset/black.
     // A full-frame rectangle still expressed in that old (larger) space is remapped to the live back buffer;
     // smaller or already-correct rects (UI, shadow maps, the mod's own targets) are left untouched.
+    // Returns whether the rect was remapped.
     template<class T>
-    static void RemapRectToCurrentBB(T& x, T& y, T& w, T& h) {
-        if (!s_gameBBW || !s_bbW || s_bbW == s_gameBBW) return;   // no adaptive resize in effect
-        if ((float)(x + w) < s_gameBBW * 0.9f || (float)(y + h) < s_gameBBH * 0.9f) return;  // not a stale full-frame rect
+    static bool RemapRectToCurrentBB(T& x, T& y, T& w, T& h) {
+        if (!s_gameBBW || !s_bbW || s_bbW == s_gameBBW) return false;   // no adaptive resize in effect
+        // Only the world view is remapped: it is (near) full width and tall enough to be the scene
+        // rather than a HUD/UI sub-rect. This widens the earlier ~full-frame (>=90% height) heuristic
+        // so it also covers race scenes whose world viewport is a sub-rect because the dashboard/HUD or
+        // a standings/position overlay occupies part of the screen. Leaving that viewport unscaled was
+        // what produced the tiled eye image under adaptive downscale (race scenes, pre-existing). Small
+        // UI sub-rects keep their current placement. The whole remap is gated to the back buffer by the
+        // caller (CurrentRTIsBackBuffer), so the mod's own targets (HUD/mirror/overlay) and off-screen
+        // RTs (shadow maps) are never touched.
+        if ((float)w < s_gameBBW * 0.9f) return false;   // not full width -> HUD/minimap, leave it
+        if ((float)h < s_gameBBH * 0.5f) return false;   // too short to be the world view
         float fx = (float)s_bbW / s_gameBBW, fy = (float)s_bbH / s_gameBBH;   // uniform scale, aspect preserved
         x = (T)((float)x * fx);
         y = (T)((float)y * fy);
         w = (T)((float)w * fx);
         h = (T)((float)h * fy);
+        return true;
     }
 
     // Only remap when the active render target is the back buffer (Codex P2): a shadow map or any
     // other off-screen target of a different size must not be scaled by the adaptive step.
-    bool CurrentRTIsBackBuffer() {
+    // Round 13: hudOut additionally reports the HUD layer - after an adaptive step it has the live
+    // back buffer's size, so full-frame rects there need the same scale (the game's canvas vp).
+    bool CurrentRTIsBackBuffer(bool* hudOut = nullptr) {
         IDirect3DSurface9* rt = nullptr;
         bool isBB = false;
         if (SUCCEEDED(real->GetRenderTarget(0, &rt)) && rt) {
             isBB = (rt == s_bbSurface);
+            if (hudOut) *hudOut = (rt == s_hudRT);
             rt->Release();
+        } else if (hudOut) {
+            *hudOut = false;
         }
         return isBB;
     }
 
     HRESULT STDMETHODCALLTYPE SetViewport(CONST D3DVIEWPORT9* vp) override {
+        if (!AdaptiveResizeActive()) return real->SetViewport(vp);
         D3DVIEWPORT9 r = *vp;
-        if (CurrentRTIsBackBuffer()) RemapRectToCurrentBB(r.X, r.Y, r.Width, r.Height);
+        bool isHud = false;
+        bool isBB = CurrentRTIsBackBuffer(&isHud);   // round 13: hud counts as bb-space (same size)
+        bool remapped = false;
+        // The eye-restore path re-sets exactly the viewport we last emitted; remapping that output
+        // again compounds the scale per eye (Codex P2), so an exact round-trip passes through.
+        static D3DVIEWPORT9 s_lastOut = {};
+        static bool s_hasLastOut = false;
+        static UINT s_lastOutGW = 0, s_lastOutGH = 0, s_lastOutBW = 0, s_lastOutBH = 0;
+        // Round 20 (review P2): the memo is keyed on the baseline AND the live size it was
+        // computed for - a game Reset re-seeding s_gameBBW/H or an adaptive step changing
+        // s_bbW/H must not let a stale output match the game's full-baseline viewport and skip
+        // a needed remap (viewport left larger than the live back buffer).
+        bool idem = s_hasLastOut && vp->X == s_lastOut.X && vp->Y == s_lastOut.Y &&
+                    vp->Width == s_lastOut.Width && vp->Height == s_lastOut.Height &&
+                    s_lastOutGW == s_gameBBW && s_lastOutGH == s_gameBBH &&
+                    s_lastOutBW == s_bbW && s_lastOutBH == s_bbH;
+        if ((isBB || isHud) && !idem) remapped = RemapRectToCurrentBB(r.X, r.Y, r.Width, r.Height);
+        if (remapped) {
+            s_lastOut = r;
+            s_hasLastOut = true;
+            s_lastOutGW = s_gameBBW;
+            s_lastOutGH = s_gameBBH;
+            s_lastOutBW = s_bbW;
+            s_lastOutBH = s_bbH;
+        }
         return real->SetViewport(&r);
     }
 
     HRESULT STDMETHODCALLTYPE SetScissorRect(CONST RECT* rect) override {
-        if (!rect) return real->SetScissorRect(rect);
+        if (!rect || !AdaptiveResizeActive()) return real->SetScissorRect(rect);
         RECT r = *rect;
-        if (CurrentRTIsBackBuffer()) {
+        bool isHud = false;
+        bool isBB = CurrentRTIsBackBuffer(&isHud);
+        bool remapped = false;
+        if (isBB || isHud) {
             LONG w = r.right - r.left, h = r.bottom - r.top;
-            RemapRectToCurrentBB(r.left, r.top, w, h);
+            remapped = RemapRectToCurrentBB(r.left, r.top, w, h);
             r.right = r.left + w;
             r.bottom = r.top + h;
         }
@@ -3183,9 +3922,41 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE SetRenderTarget(DWORD index, IDirect3DSurface9* surf) override {
-        if (s_hudPhase && index == 0 && surf == s_backBuffer) surf = s_hudRT;
+        // Round 13: the game's target after an adaptive step is its retired back buffer - route
+        // that into the HUD layer too, or the HUD lands in the world frame.
+        if (s_hudPhase && index == 0 && (surf == s_backBuffer || IsRetiredBB(surf))) surf = s_hudRT;
         if (index == 0) TallySurface(surf, false);
         return real->SetRenderTarget(index, surf);
+    }
+    HRESULT STDMETHODCALLTYPE GetBackBuffer(UINT chain, UINT i, D3DBACKBUFFER_TYPE type,
+                                            IDirect3DSurface9** out) override {
+        HRESULT hr = real->GetBackBuffer(chain, i, type, out);
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE GetSwapChain(UINT i, IDirect3DSwapChain9** sc) override {
+        HRESULT hr = real->GetSwapChain(i, sc);
+        if (SUCCEEDED(hr) && sc && *sc) {
+            static int nCalls;   // [VR] Round 7: module lookup only for the first few calls
+            // Round 10: hand out a wrapper so the holder's GetDevice/Present/GetBackBuffer calls
+            // become visible; the wrap forwards everything unchanged (identity-preserving cache).
+            *sc = WrapSwapChain(*sc);
+        }
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE CreateAdditionalSwapChain(D3DPRESENT_PARAMETERS* p,
+                                                       IDirect3DSwapChain9** sc) override {
+        HRESULT hr = real->CreateAdditionalSwapChain(p, sc);
+        if (SUCCEEDED(hr) && sc && *sc) {
+            static int n;
+            *sc = WrapSwapChain(*sc);
+        }
+        return hr;
+    }
+    HRESULT STDMETHODCALLTYPE ColorFill(IDirect3DSurface9* surf, CONST RECT* rect, D3DCOLOR color) override {
+        return real->ColorFill(surf, rect, color);
+    }
+    HRESULT STDMETHODCALLTYPE UpdateTexture(IDirect3DBaseTexture9* src, IDirect3DBaseTexture9* dst) override {
+        return real->UpdateTexture(src, dst);
     }
 
     // A shadow map can be depth-only: the pass then binds only its depth buffer.
@@ -3213,7 +3984,7 @@ public:
     // Same for other mods' colour clears on the HUD layer (the widescreen fix's HideAABug clears
     // 1px black lines along the screen edges, which framed the HUD panel).
     HRESULT STDMETHODCALLTYPE Clear(DWORD count, CONST D3DRECT* rects, DWORD flags, D3DCOLOR color, float z,
-                                    DWORD stencil) override {
+                                   DWORD stencil) override {
         if (s_dropDraws) return D3D_OK;
         if (s_hudPhase && (flags & D3DCLEAR_TARGET) && !FromGame(_ReturnAddress())) {
             static bool logged;
@@ -3227,6 +3998,16 @@ public:
     HRESULT STDMETHODCALLTYPE EndScene() override {
         s_skipPostPass = false;
         return real->EndScene();
+    }
+    HRESULT STDMETHODCALLTYPE GetRenderTargetData(IDirect3DSurface9* src, IDirect3DSurface9* dst) override {
+        return real->GetRenderTargetData(src, dst);
+    }
+    HRESULT STDMETHODCALLTYPE UpdateSurface(IDirect3DSurface9* src, CONST RECT* sr, IDirect3DSurface9* dst,
+                                            CONST POINT* dp) override {
+        return real->UpdateSurface(src, sr, dst, dp);
+    }
+    HRESULT STDMETHODCALLTYPE SetTextureStageState(DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD value) override {
+        return real->SetTextureStageState(stage, type, value);
     }
     HRESULT STDMETHODCALLTYPE SetSamplerState(DWORD stage, D3DSAMPLERSTATETYPE type, DWORD value) override {
         if (type != D3DSAMP_MINFILTER || stage >= 16) return real->SetSamplerState(stage, type, value);
@@ -3263,40 +4044,42 @@ public:
     HRESULT STDMETHODCALLTYPE DrawPrimitive(D3DPRIMITIVETYPE type, UINT start, UINT count) override {
         if (s_dropDraws || s_skipPostPass || s_texHidden) return D3D_OK;
         CountEyeDrawCall();
-        if (g_cfg.hudProbe || (g_cfg.dashRenderer > 0.5f && s_dashEye.on)) HudProbe_OtherDraw(real);
+        if (s_hudPhase && (g_cfg.hudProbe || (g_cfg.dashRenderer > 0.5f && s_dashEye.on))) HudProbe_OtherDraw(real);
         return real->DrawPrimitive(type, start, count);
     }
     HRESULT STDMETHODCALLTYPE SetIndices(IDirect3DIndexBuffer9* ib) override {
-        s_curIndices = ib;
+        if (s_curIndices != ib) { s_curIndices = ib; s_ibDirty = true; }
         return real->SetIndices(ib);
     }
     HRESULT STDMETHODCALLTYPE DrawIndexedPrimitive(D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT verts, UINT start,
                                                    UINT count) override {
         if (s_dropDraws || s_skipPostPass || s_texHidden) return D3D_OK;
         CountEyeDrawCall();
-        bool probe = g_cfg.hudProbe || (g_cfg.dashRenderer > 0.5f && s_dashEye.on);
-        if (probe) HudProbe_OtherDraw(real);
-        bool mirrorCandidates = s_mirrorEye && s_mirrorValid &&
+        if (s_hudPhase && (g_cfg.hudProbe || (g_cfg.dashRenderer > 0.5f && s_dashEye.on))) HudProbe_OtherDraw(real);
+        if (s_ibDirty) RefreshIbFlags();
+        if (!s_ibFlags) return real->DrawIndexedPrimitive(type, base, minIndex, verts, start, count);
+        bool mirrorCandidates = (s_ibFlags & 1) && s_mirrorEye && s_mirrorValid &&
                                 (!s_pendingMirrors.empty() || !s_glassJobs.empty());
         bool playerView = mirrorCandidates && DrawingPlayerView();
         bool mirrorJobs = mirrorCandidates && playerView;
-        bool wheelJobs = s_wheelEye.active && !s_wheelDraws.empty();
-        bool dashJobs = (s_colorEye && (!s_colorTris.empty() || (s_customDriverIb && !s_customDriverDrawn))) ||
-                        (s_dashEye.on && s_dashEye.added && !s_dashEye.drawn);
+        bool wheelJobs = (s_ibFlags & 2) && s_wheelEye.active && !s_wheelDraws.empty();
+        bool dashJobs = (s_ibFlags & 4) &&
+                        ((s_colorEye && (!s_colorTris.empty() || (s_customDriverIb && !s_customDriverDrawn))) ||
+                         (s_dashEye.on && s_dashEye.added && !s_dashEye.drawn));
         if (!mirrorJobs && !wheelJobs && !dashJobs) return real->DrawIndexedPrimitive(type, base, minIndex, verts, start, count);
         HRESULT hr;
         if (!DrawMirrorGlassNative(real, type, base, minIndex, verts, start, count, playerView, &hr) &&
             !DrawWheelMarked(real, type, base, minIndex, verts, start, count, &hr))
             hr = real->DrawIndexedPrimitive(type, base, minIndex, verts, start, count);
-        AfterModelDraw();
-        AfterModelDrawDash();
+        if (mirrorJobs) AfterModelDraw();
+        if (dashJobs) AfterModelDrawDash();
         return hr;
     }
     HRESULT STDMETHODCALLTYPE DrawPrimitiveUP(D3DPRIMITIVETYPE type, UINT count, CONST void* data, UINT stride) override {
         if (s_dropDraws || s_skipPostPass || s_texHidden) return D3D_OK;
         CountEyeDrawCall();
         HRESULT hr = real->DrawPrimitiveUP(type, count, data, stride);
-        if ((g_cfg.hudProbe || (g_cfg.dashRenderer > 0.5f && s_dashEye.on)) && SUCCEEDED(hr)) HudProbe_Draw(real, type, count, data, stride);
+        if (s_hudPhase && (g_cfg.hudProbe || (g_cfg.dashRenderer > 0.5f && s_dashEye.on)) && SUCCEEDED(hr)) HudProbe_Draw(real, type, count, data, stride);
         return hr;
     }
     HRESULT STDMETHODCALLTYPE DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE type, UINT minIndex, UINT verts, UINT count,
@@ -3304,7 +4087,7 @@ public:
                                                      UINT stride) override {
         if (s_dropDraws || s_skipPostPass || s_texHidden) return D3D_OK;
         CountEyeDrawCall();
-        if (g_cfg.hudProbe || (g_cfg.dashRenderer > 0.5f && s_dashEye.on)) HudProbe_OtherDraw(real);
+        if (s_hudPhase && (g_cfg.hudProbe || (g_cfg.dashRenderer > 0.5f && s_dashEye.on))) HudProbe_OtherDraw(real);
         return real->DrawIndexedPrimitiveUP(type, minIndex, verts, count, indices, fmt, data, stride);
     }
 
@@ -3359,6 +4142,11 @@ public:
         HRESULT hr = real->CreateCubeTexture(edge, levels, usage, fmt, pool, tex, shared);
         if (SUCCEEDED(hr) && tex && *tex) ForgetDepthTexture(*tex);
         return hr;
+    }
+    HRESULT STDMETHODCALLTYPE CreateRenderTarget(UINT w, UINT h, D3DFORMAT fmt, D3DMULTISAMPLE_TYPE ms,
+                                                DWORD msQuality, BOOL lockable, IDirect3DSurface9** surf,
+                                                HANDLE* shared) override {
+        return real->CreateRenderTarget(w, h, fmt, ms, msQuality, lockable, surf, shared);
     }
 
     HRESULT STDMETHODCALLTYPE CreateVertexBuffer(UINT len, DWORD usage, DWORD fvf, D3DPOOL pool, IDirect3DVertexBuffer9** vb,
@@ -3447,6 +4235,15 @@ static void FitWindow(HWND wnd, UINT w, UINT h) {
 static void UpdateAdaptiveResolution(float frameMs, float budgetMs) {
     if (!s_dev || !s_wrap) return;
     if (!g_cfg.adaptiveResolution || _stricmp(g_cfg.resolution, "auto") != 0) return;
+    // Loading/pause gate: outside the running world (loading screens, front end, results) or with
+    // the sim paused, the over-budget frames are loading work that fewer pixels cannot fix - the
+    // ladder would cascade down to AdaptiveMinScale with a Reset hitch every ~0.5 s for a screen
+    // that renders fine at any scale. Hold the controller and drop any inherited momentum, so the
+    // counters restart fresh the moment the sim runs again.
+    if (!DrivingUnpaused()) {
+        s_adaptOver = s_adaptUnder = 0;
+        return;
+    }
     if (s_adaptiveScale < 0.0f) s_adaptiveScale = g_cfg.resolutionScale;  // sync on first use
 
     const int kSustain = 30;          // frames (~0.5s) of sustained overrun before stepping down
@@ -3568,6 +4365,8 @@ static HRESULT WINAPI hkCreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE t
     if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
         if (s_bbSurface) s_bbSurface->Release();
         s_bbSurface = bb;
+        s_retiredBB.clear();     // round 15/16/17: fresh device - nothing cached against the old swap chain
+        ReleaseDumpConv();       // [VR] Round 7: as is the dump fallback target
     }
     return hr;
 }

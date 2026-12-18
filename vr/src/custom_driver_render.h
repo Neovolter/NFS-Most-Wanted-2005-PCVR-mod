@@ -25,11 +25,13 @@ static void ReleaseCustomDriver() {
     if (s_customDriverTexture) s_customDriverTexture->Release();
     s_customDriverTexture = nullptr;
     s_customDriverIb = nullptr;
+    s_ibDirty = true;
     s_customDriverHavePose = false;
 }
 void D3D_AddCustomDriver(void* ib, const float* world, const CustomDriver::Controls& controls) {
     if (!s_colorEye || s_customDriverIb || !ib || !world || g_cfg.showCustomDriverModel < 0.5f) return;
     s_customDriverIb = ib;
+    s_ibDirty = true;
     memcpy(&s_customDriverWorld, world, sizeof(s_customDriverWorld));
     s_customDriverControls = controls;
 }

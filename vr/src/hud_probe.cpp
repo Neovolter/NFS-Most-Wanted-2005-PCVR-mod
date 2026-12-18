@@ -13,35 +13,32 @@ static_assert(sizeof(HudProbeVertex) == 32, "v1.3 FE vertex stride");
 
 void HudProbeAtlas::Release() {
     if (state_) state_->Release();
-    if (target_) target_->Release();
     if (surface_) surface_->Release();
     if (texture_) texture_->Release();
-    state_ = nullptr; target_ = surface_ = nullptr; texture_ = nullptr; valid_ = false;
+    state_ = nullptr; surface_ = nullptr; texture_ = nullptr; valid_ = false; cleared_ = false;
 }
 
-HRESULT HudProbeAtlas::Begin(IDirect3DDevice9* dev, D3DMULTISAMPLE_TYPE samples, DWORD quality) {
-    valid_ = false; failed_ = false;
+HRESULT HudProbeAtlas::Begin(IDirect3DDevice9* dev, D3DMULTISAMPLE_TYPE, DWORD) {
+    valid_ = false; failed_ = false; cleared_ = false;
     HRESULT hr = S_OK;
-    if (!texture_ || samples_ != samples || quality_ != quality) {
-        Release(); samples_ = samples; quality_ = quality;
+    if (!texture_) {
+        Release();
+        // 2D axis-aligned HUD quads with depth/stencil unbound: render straight to the non-MSAA
+        // texture surface, skipping the MSAA render target and End() StretchRect resolve.
         hr = dev->CreateTexture(Size, Size, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
                                 D3DPOOL_DEFAULT, &texture_, nullptr);
         if (SUCCEEDED(hr)) hr = texture_->GetSurfaceLevel(0, &surface_);
-        if (SUCCEEDED(hr)) hr = dev->CreateRenderTarget(Size, Size, D3DFMT_A8R8G8B8,
-                                                       samples, quality, FALSE, &target_, nullptr);
         if (SUCCEEDED(hr)) hr = dev->CreateStateBlock(D3DSBT_ALL, &state_);
         if (FAILED(hr)) { Release(); return hr; }
     }
-    hr = dev->ColorFill(target_, nullptr, 0);
-    failed_ = FAILED(hr);
-    return hr;
+    return S_OK;
 }
 
 HRESULT HudProbeAtlas::Duplicate(IDirect3DDevice9* dev, const HudProbeVertex* quad,
                                  float scaleX, float scaleY, const HudProbeRect& source, bool* outside,
                                  const HudProbeRect* clip, float shiftX) {
     *outside = false;
-    if (!target_ || failed_) return E_FAIL;
+    if (!surface_ || failed_) return E_FAIL;
     float w = source.right - source.left, h = source.bottom - source.top;
     if (!(w > 0 && h > 0 && scaleX > 0 && scaleY > 0) ||
         !std::isfinite(w + h + scaleX + scaleY)) return E_INVALIDARG;
@@ -57,6 +54,11 @@ HRESULT HudProbeAtlas::Duplicate(IDirect3DDevice9* dev, const HudProbeVertex* qu
         v.y = ((source.top + source.bottom) * 0.5f - y) * fit;
     }
 
+    if (!cleared_) {
+        HRESULT chr = dev->ColorFill(surface_, nullptr, 0);
+        if (FAILED(chr)) { failed_ = true; return chr; }
+        cleared_ = true;
+    }
     HRESULT hr = state_->Capture();
     if (FAILED(hr)) { failed_ = true; return hr; }
     IDirect3DSurface9 *previous = nullptr, *depth = nullptr;
@@ -91,7 +93,7 @@ HRESULT HudProbeAtlas::Duplicate(IDirect3DDevice9* dev, const HudProbeVertex* qu
     }
     if (cell.left < cell.right && cell.top < cell.bottom) {
         hr = dev->SetDepthStencilSurface(nullptr);
-        if (SUCCEEDED(hr)) hr = dev->SetRenderTarget(0, target_);
+        if (SUCCEEDED(hr)) hr = dev->SetRenderTarget(0, surface_);
         D3DVIEWPORT9 atlasViewport = {0, 0, Size, Size, 0, 1};
         if (SUCCEEDED(hr)) hr = dev->SetViewport(&atlasViewport);
         if (SUCCEEDED(hr)) hr = dev->SetScissorRect(&cell);
@@ -114,9 +116,14 @@ HRESULT HudProbeAtlas::Duplicate(IDirect3DDevice9* dev, const HudProbeVertex* qu
 }
 
 HRESULT HudProbeAtlas::End(IDirect3DDevice9* dev) {
-    if (!target_ || failed_) { valid_ = false; return E_FAIL; }
-    HRESULT hr = dev->StretchRect(target_, nullptr, surface_, nullptr, D3DTEXF_NONE);
-    valid_ = SUCCEEDED(hr); return hr;
+    if (!surface_ || failed_) { valid_ = false; return E_FAIL; }
+    // P2: no Duplicate happened this frame - publish a cleared atlas so an empty frame can
+    // never expose the previous frame's pixels (hud_probe_render_tests.cpp asserts zeros).
+    if (!cleared_) {
+        if (!dev || FAILED(dev->ColorFill(surface_, nullptr, 0))) { failed_ = true; valid_ = false; return E_FAIL; }
+        cleared_ = true;
+    }
+    valid_ = true; return S_OK;
 }
 
 namespace {
@@ -150,34 +157,48 @@ float componentShift[DASH_EL_COUNT], drawShift[DASH_EL_COUNT], canvasExtra;
 bool directActive, directOk, directReady;
 unsigned directFailure;
 unsigned componentDraws[DASH_EL_COUNT], completedDraws[DASH_EL_COUNT];
-IDirect3DSurface9 *remainingTarget, *remainingSurface;
+IDirect3DSurface9* remainingSurface;
 IDirect3DTexture9* remainingTexture;
 D3DSURFACE_DESC remainingDesc = {};
+unsigned remainingDraws = 0;
+bool remainingCleared = false;
+int cachedFixHud = -1;
+int ReadFixHudOnce() {
+    if (cachedFixHud < 0) {
+        char ini[MAX_PATH]; ConfigFile("NFSMostWanted.WidescreenFix.ini", ini, false);
+        cachedFixHud = (int)GetPrivateProfileIntA("MAIN", "FixHUD", 0, ini);
+    }
+    return cachedFixHud;
+}
 void ReleaseRemaining() {
-    if (remainingTarget) remainingTarget->Release();
     if (remainingSurface) remainingSurface->Release();
     if (remainingTexture) remainingTexture->Release();
-    remainingTarget = remainingSurface = nullptr; remainingTexture = nullptr;
+    remainingSurface = nullptr; remainingTexture = nullptr;
+    remainingDraws = 0; remainingCleared = false;
 }
 bool BeginRemaining(IDirect3DDevice9* dev, const D3DSURFACE_DESC& d) {
-    if (!remainingTarget || d.Width != remainingDesc.Width || d.Height != remainingDesc.Height ||
-        d.MultiSampleType != remainingDesc.MultiSampleType || d.MultiSampleQuality != remainingDesc.MultiSampleQuality) {
+    remainingDraws = 0; remainingCleared = false;
+    if (!remainingSurface || d.Width != remainingDesc.Width || d.Height != remainingDesc.Height) {
         ReleaseRemaining(); remainingDesc = d;
         HRESULT hr = dev->CreateTexture(d.Width,d.Height,1,D3DUSAGE_RENDERTARGET,D3DFMT_A8R8G8B8,
                                         D3DPOOL_DEFAULT,&remainingTexture,nullptr);
         if (SUCCEEDED(hr)) hr = remainingTexture->GetSurfaceLevel(0,&remainingSurface);
-        if (SUCCEEDED(hr)) hr = dev->CreateRenderTarget(d.Width,d.Height,D3DFMT_A8R8G8B8,
-                        d.MultiSampleType,d.MultiSampleQuality,FALSE,&remainingTarget,nullptr);
         if (FAILED(hr)) { ReleaseRemaining(); return false; }
     }
-    return SUCCEEDED(dev->ColorFill(remainingTarget,nullptr,0));
+    return true;
 }
 HRESULT DuplicateRemaining(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, UINT count, const void* data, UINT stride) {
+    if (!remainingCleared) {
+        HRESULT chr = dev->ColorFill(remainingSurface, nullptr, 0);
+        if (FAILED(chr)) return chr;
+        remainingCleared = true;
+    }
+    remainingDraws++;
     IDirect3DSurface9 *rt=nullptr,*ds=nullptr;
     D3DVIEWPORT9 vp = {}; dev->GetViewport(&vp);
     HRESULT hr=dev->GetRenderTarget(0,&rt); dev->GetDepthStencilSurface(&ds);
     if (SUCCEEDED(hr)) hr=dev->SetDepthStencilSurface(nullptr);
-    if (SUCCEEDED(hr)) hr=dev->SetRenderTarget(0,remainingTarget);
+    if (SUCCEEDED(hr)) hr=dev->SetRenderTarget(0,remainingSurface);
     if (SUCCEEDED(hr)) hr=dev->SetViewport(&vp);
     if (SUCCEEDED(hr)) hr=dev->DrawPrimitiveUP(type,count,data,stride);
     HRESULT restore=dev->SetRenderTarget(0,rt);
@@ -443,7 +464,7 @@ void HudProbe_Install() {
 
 void HudProbe_Begin(IDirect3DDevice9* dev, IDirect3DSurface9* hud, int w, int h, bool allowDirect) {
     directReady = directActive = false;
-    if ((!g_cfg.hudProbe && g_cfg.dashRenderer < 0.5f) || !installed) return;
+    if ((!g_cfg.hudProbe && (!allowDirect || g_cfg.dashRenderer < 0.5f)) || !installed) return;
     thread = GetCurrentThreadId(); current = nullptr; currentCached = false; active = true; frame = {}; frameId++;
     width = w; height = h; expectedHud = hud;
     D3DSURFACE_DESC desc = {}; hud->GetDesc(&desc); samples = desc.MultiSampleType; quality = desc.MultiSampleQuality;
@@ -473,8 +494,7 @@ void HudProbe_Begin(IDirect3DDevice9* dev, IDirect3DSurface9* hud, int w, int h,
         fprintf(objectFile, "%u,%08X,%08X,%08X,%08X,%08X,%u,%08X,%d,%g,%g,%g,%g\n", frameId,
             (unsigned)o.package, (unsigned)o.address, o.hash, o.parent, o.group, o.type, o.flags, o.speedo, o.x, o.y, o.w, o.h);
     atlasOk = g_cfg.hudProbe && SUCCEEDED(atlas.Begin(dev, desc.MultiSampleType, desc.MultiSampleQuality));
-    char ini[MAX_PATH]; ConfigFile("NFSMostWanted.WidescreenFix.ini",ini,false);
-    fixHud = (int)GetPrivateProfileIntA("MAIN","FixHUD",0,ini);
+    fixHud = ReadFixHudOnce();
     // The canvas's extra width over the 640-unit layout (0 without FixHUD); a narrower one is
     // nothing we know, and is left to the crops.
     float extra = scaleX > 0 ? 2 / scaleX - 640 : -1;
@@ -580,7 +600,6 @@ void HudProbe_End(IDirect3DDevice9* dev) {
     directReady = directActive && directOk;
     if (directReady) {
         for (auto& c : components) directReady &= SUCCEEDED(c.End(dev));
-        directReady &= SUCCEEDED(dev->StretchRect(remainingTarget,nullptr,remainingSurface,nullptr,D3DTEXF_NONE));
     }
     memcpy(completedDraws,componentDraws,sizeof(completedDraws));
     static int lastPath=-1;
@@ -606,6 +625,7 @@ IDirect3DTexture9* HudComponents_Texture(int element) {
     return directReady && element>=0 && element<DASH_EL_COUNT && completedDraws[element] ? components[element].Texture() : nullptr;
 }
 IDirect3DSurface9* HudComponents_Remaining() { return directReady ? remainingSurface : nullptr; }
+bool HudComponents_HasRemaining() { return directReady && remainingDraws > 0; }
 float HudCanvasExtra() { return canvasExtra; }
 float HudCanvasShift(int element) { return element>=0 && element<DASH_EL_COUNT ? componentShift[element] : 0; }
 bool HudComponents_Coverage(int element, float out[4]) {

@@ -920,22 +920,14 @@ void* RvmSurface() {
     return active ? surface : nullptr;
 }
 
-// Driving: in the world, the simulation running, not paused.
-constexpr uintptr_t kInWorld = 0x468380;          // bool GameFlow: in the world, cdecl
-constexpr uintptr_t kSimGetState = 0x6E8D20;      // int Sim::GetState(), cdecl: 3 = running
-constexpr uintptr_t kFEManager = 0x91CAE0;        // FEManager*
-constexpr uintptr_t kShouldPauseSim = 0x525B20;   // bool FEManager::ShouldPauseSimulation(bool), cdecl
-
-bool DrivingUnpaused() {
-    if (!((bool(__cdecl*)())kInWorld)()) return false;
-    if (((int(__cdecl*)())kSimGetState)() != 3) return false;
-    return !(*(void**)kFEManager && ((bool(__cdecl*)(bool))kShouldPauseSim)(true));
-}
-
 // The steering wheel in front of the HUD (d3d9proxy): the seat (the game camera in the seat,
 // without the head) as world axes, origin, right, up, forward, and the eye's view and projection.
-void BeginWheelHud(void* view, const uint8_t* seatParams) {
-    bool on = g_cfg.wheelOverHud > 0.5f && DrivingUnpaused();
+void BeginWheelHud(void* view, const uint8_t* seatParams, bool seated) {
+    // Only from the seat: an exterior camera (chase/hood/bumper) never shows the steering
+    // wheel, so the wheel-eye must not claim the HUD there - the headset's HUD layer and the
+    // spectator blend stay on (they were suppressed by s_hudInEyes while the panel, placed
+    // from the exterior camera's basis, rasterized nothing). Same gate as BeginDash below.
+    bool on = g_cfg.wheelOverHud > 0.5f && seated && DrivingUnpaused();
     M4 V;
     memcpy(&V, seatParams + kCamMatrix, sizeof(V));
     M4 W = MInvRigid(V);   // rows: right, down, forward, position
@@ -1116,7 +1108,7 @@ void __cdecl hkRenderScene() {
         }
         Cockpit_BeginEye();
         BeginMirrors(view);
-        BeginWheelHud(view, base);
+        BeginWheelHud(view, base, seated);
         BeginDash(view, seated);
         s_secondEye = eye > 0;
         D3D_EyePassBegin(eye);
@@ -1419,6 +1411,43 @@ void EnlargeFrameMemory() {
 } // namespace
 
 bool Game_MirrorShaderPatchOk() { return s_mirrorShaderPatchOk; }
+
+// Driving: in the world, the simulation running, not paused.
+constexpr uintptr_t kInWorld = 0x468380;          // bool GameFlow: in the world, cdecl
+constexpr uintptr_t kSimGetState = 0x6E8D20;      // int Sim::GetState(), cdecl: 3 = running
+constexpr uintptr_t kFEManager = 0x91CAE0;        // FEManager*
+constexpr uintptr_t kShouldPauseSim = 0x525B20;   // bool FEManager::ShouldPauseSimulation(bool), cdecl
+
+bool DrivingUnpaused() {
+    // Short-circuit order preserved from the pre-instrumentation version: Sim::GetState is
+    // only probed in the world, ShouldPauseSimulation only while the sim runs - their
+    // preconditions outside those states are unverified. Skipped probes log as -1.
+    // Player-vehicle registry count (vector 0x0092D908 +0xC, tester R66-R68): a plain data
+    // read, always safe - 0 through roster/grid setup, 1 once the player vehicle spawns at
+    // engine start and throughout free-roam: the race/control phase signal the first three
+    // inputs cannot provide (without it the gate opens when the roster FE closes - R59).
+    const uint32_t veh = *(volatile uint32_t*)0x0092D914;
+    const bool inWorld = ((bool(__cdecl*)())kInWorld)();
+    int sim = -1;
+    int paused = -1;
+    bool on = false;
+    if (inWorld) {
+        sim = ((int(__cdecl*)())kSimGetState)();
+        if (sim == 3) {
+            paused = *(void**)kFEManager && ((bool(__cdecl*)(bool))kShouldPauseSim)(true) ? 1 : 0;
+            on = paused == 0 && veh != 0;
+        }
+    }
+    // Gate transitions only: the adaptive ladder is held while this is false, so the log
+    // shows exactly which input opened or closed it (race grid setup opens it pre-GO - R59).
+    static bool wasOn = false;
+    if (on != wasOn) {
+        Log("game: driving gate %s (inWorld=%d sim=%d paused=%d veh=%u)",
+            on ? "open" : "closed", inWorld ? 1 : 0, sim, paused, (unsigned)veh);
+        wasOn = on;
+    }
+    return on;
+}
 
 // Logs any frame that ran out of frame memory.
 void Game_CheckFrameMemory() {
