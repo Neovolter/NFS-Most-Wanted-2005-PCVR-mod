@@ -3,11 +3,14 @@
   One-time, elevated setup for the QA self-hosted GitHub Actions runner.
 
   What it does (all reversible, all documented in qa\runner\README.md):
-    1. creates a dedicated local NON-administrator account (default qa-runner)
+    1. verifies system-wide Git + Python are on the MACHINE PATH - the only
+       PATH the runner account sees (fail closed if missing)
     2. downloads the official GitHub Actions runner to C:\QA-Runner
+       (honors -Proxy, else the HTTPS_PROXY / HTTP_PROXY environment vars)
     3. registers it against this repository with your one-time token
-    4. grants the qa-runner account modify rights on that folder only
-    5. plants a Startup shortcut so the runner starts when qa-runner logs in
+    4. creates a dedicated local NON-administrator account (default qa-runner)
+    5. grants the qa-runner account modify rights on that folder only
+    6. plants a Startup shortcut so the runner starts when qa-runner logs in
 
   What it never does: installs no services, changes no OpenXR/runtime/game
   settings, touches no files outside C:\QA-Runner + the new account's Startup
@@ -19,10 +22,20 @@
 param(
     [string]$RepoUrl  = 'https://github.com/Neovolter/NFS-Most-Wanted-2005-PCVR-mod',
     [string]$RunnerDir = 'C:\QA-Runner',
-    [string]$Account   = 'qa-runner'
+    [string]$Account   = 'qa-runner',
+    [string]$Proxy     = ''
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Proxy: explicit -Proxy wins, else honor the standard env vars. Set those
+# MACHINE-wide (system properties) so the runner process, started by the
+# qa-runner account, inherits them too (tester readiness finding: this
+# machine reaches GitHub only via a local proxy).
+if (-not $Proxy) {
+    if ($env:HTTPS_PROXY) { $Proxy = $env:HTTPS_PROXY }
+    elseif ($env:HTTP_PROXY) { $Proxy = $env:HTTP_PROXY }
+}
 
 # --- elevate once if needed ---------------------------------------------------
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -38,17 +51,43 @@ Write-Host '=== QA runner setup ===' -ForegroundColor Cyan
 Write-Host "Repository : $RepoUrl"
 Write-Host "Runner dir : $RunnerDir"
 Write-Host "Account    : $Account"
+if ($Proxy) { Write-Host "Proxy      : $Proxy" }
 Write-Host ''
 
-# --- prerequisites ------------------------------------------------------------
-foreach ($need in @('git')) {
-    if (-not (Get-Command $need -ErrorAction SilentlyContinue)) {
-        Write-Warning "$need not found on PATH. Install Git for Windows (system-wide) before the first QA run; builds can proceed without it but git describe versioning will fall back to 'dev'."
+# --- prerequisites: qa-runner sees the MACHINE PATH only ----------------------
+# Per-user installs (scoop shims, AppData) live under C:\Users\<setup-user>,
+# whose ACL the runner account cannot even traverse - a runner configured
+# against them dies at checkout/preflight. Fail closed here instead
+# (tester readiness finding).
+$machineDirs = ([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';') |
+    Where-Object { $_ }
+$machineGit = $null
+$machinePy = $null
+foreach ($d in $machineDirs) {
+    $d = $d.Trim().Trim('"')
+    if (-not $d) { continue }
+    $g = Join-Path $d 'git.exe'
+    if (-not $machineGit -and (Test-Path -LiteralPath $g -ErrorAction SilentlyContinue)) { $machineGit = $g }
+    if (-not $machinePy) {
+        foreach ($n in 'python.exe', 'py.exe') {
+            $c = Join-Path $d $n
+            if (Test-Path -LiteralPath $c -ErrorAction SilentlyContinue) { $machinePy = $c; break }
+        }
     }
 }
-$py = $null
-foreach ($c in 'py', 'python', 'python3') { if (Get-Command $c -ErrorAction SilentlyContinue) { $py = $c; break } }
-if (-not $py) { Write-Warning 'Python 3 not found on PATH. Install Python 3 (system-wide) - the QA checks require it.' }
+$missing = @()
+if (-not $machineGit) { $missing += 'Git for Windows' }
+if (-not $machinePy) { $missing += 'Python 3' }
+if ($missing.Count -gt 0) {
+    Write-Host "[FAIL] not on the MACHINE PATH: $($missing -join ', ')" -ForegroundColor Red
+    Write-Host '  The runner account only sees the system PATH; per-user installs' -ForegroundColor Red
+    Write-Host '  (scoop, AppData) cannot work for it. Install system-wide (keep the' -ForegroundColor Red
+    Write-Host '  default "install for all users / add to PATH"), then re-run this' -ForegroundColor Red
+    Write-Host '  script. See qa\runner\README.md prerequisites.' -ForegroundColor Red
+    exit 1
+}
+Write-Host "[ok] machine PATH provides git ($machineGit)" -ForegroundColor Green
+Write-Host "[ok] machine PATH provides python ($machinePy)" -ForegroundColor Green
 
 # Membership helper: every local group the account belongs to EXCEPT the
 # default Users group (S-1-5-32-545). SID-based, so localized Windows cannot
@@ -80,7 +119,48 @@ function Get-NonStandardGroupList([string]$UserName) {
     return $offenders
 }
 
-# --- 1. dedicated non-admin account ------------------------------------------
+# --- 1. download the official runner -----------------------------------------
+if (-not (Test-Path (Join-Path $RunnerDir '.runner'))) {
+    New-Item -ItemType Directory -Force -Path $RunnerDir | Out-Null
+    Write-Host '[..] downloading latest GitHub Actions runner release...'
+    if ($Proxy) { Write-Host "    using proxy: $Proxy" }
+    $irm = @{ Uri    = 'https://api.github.com/repos/actions/runner/releases/latest'
+              Headers = @{ 'User-Agent' = 'qa-runner-setup' } }
+    if ($Proxy) { $irm['Proxy'] = $Proxy }
+    $rel = Invoke-RestMethod @irm
+    $asset = $rel.assets | Where-Object { $_.name -like 'actions-runner-win-x64-*.zip' } | Select-Object -First 1
+    if (-not $asset) { throw 'runner release asset not found' }
+    $zip = Join-Path $env:TEMP $asset.name
+    $iwr = @{ Uri = $asset.browser_download_url; OutFile = $zip }
+    if ($Proxy) { $iwr['Proxy'] = $Proxy }
+    Invoke-WebRequest @iwr
+    Expand-Archive -Path $zip -DestinationPath $RunnerDir -Force
+    Remove-Item $zip -Force
+    Write-Host "[ok] runner $($rel.tag_name) extracted to $RunnerDir" -ForegroundColor Green
+} else {
+    Write-Host '[ok] runner already present in $RunnerDir (skipping download).' -ForegroundColor Green
+}
+
+# --- 2. register against the repository --------------------------------------
+if (-not (Test-Path (Join-Path $RunnerDir '.runner'))) {
+    Write-Host ''
+    Write-Host 'Paste the runner registration token.' -ForegroundColor Yellow
+    Write-Host 'GitHub > Settings > Actions > Runners > New runner > Windows x64 > copy the token'
+    $token = Read-Host 'Token'
+    if ([string]::IsNullOrWhiteSpace($token)) { throw 'no token provided' }
+    Push-Location $RunnerDir
+    try {
+        cmd /c "config.cmd --unattended --url `"$RepoUrl`" --token `"$token`" --name `"$env:COMPUTERNAME-qa`" --replace 2>&1" |
+            ForEach-Object { Write-Host "  $_" }
+    } finally {
+        Pop-Location
+        $token = $null  # never persisted
+    }
+    if (-not (Test-Path (Join-Path $RunnerDir '.runner'))) { throw 'registration failed - see output above' }
+    Write-Host '[ok] runner registered (interactive mode: NO Windows service, so render tests get a real GPU session).' -ForegroundColor Green
+}
+
+# --- 3. dedicated non-admin account ------------------------------------------
 $plainPwd = $null
 $existing = Get-LocalUser -Name $Account -ErrorAction SilentlyContinue
 if ($existing) {
@@ -135,44 +215,10 @@ if ($existing) {
     Write-Host " ACCOUNT PASSWORD (shown once, store it now):" -ForegroundColor Magenta
     Write-Host "   user: $Account" -ForegroundColor Magenta
     Write-Host "   pass: $plainPwd" -ForegroundColor Magenta
+    Write-Host "   (a later failure re-runs silently without re-showing this;" -ForegroundColor Magenta
+    Write-Host "    if lost: elevate and run:  net user $Account *)" -ForegroundColor Magenta
     Write-Host '======================================================' -ForegroundColor Magenta
     Write-Host ''
-}
-
-# --- 2. download the official runner -----------------------------------------
-if (-not (Test-Path (Join-Path $RunnerDir '.runner'))) {
-    New-Item -ItemType Directory -Force -Path $RunnerDir | Out-Null
-    Write-Host '[..] downloading latest GitHub Actions runner release...'
-    $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/actions/runner/releases/latest' `
-                             -Headers @{ 'User-Agent' = 'qa-runner-setup' }
-    $asset = $rel.assets | Where-Object { $_.name -like 'actions-runner-win-x64-*.zip' } | Select-Object -First 1
-    if (-not $asset) { throw 'runner release asset not found' }
-    $zip = Join-Path $env:TEMP $asset.name
-    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zip
-    Expand-Archive -Path $zip -DestinationPath $RunnerDir -Force
-    Remove-Item $zip -Force
-    Write-Host "[ok] runner $($rel.tag_name) extracted to $RunnerDir" -ForegroundColor Green
-} else {
-    Write-Host '[ok] runner already present in $RunnerDir (skipping download).' -ForegroundColor Green
-}
-
-# --- 3. register against the repository --------------------------------------
-if (-not (Test-Path (Join-Path $RunnerDir '.runner'))) {
-    Write-Host ''
-    Write-Host 'Paste the runner registration token.' -ForegroundColor Yellow
-    Write-Host 'GitHub > Settings > Actions > Runners > New runner > Windows x64 > copy the token'
-    $token = Read-Host 'Token'
-    if ([string]::IsNullOrWhiteSpace($token)) { throw 'no token provided' }
-    Push-Location $RunnerDir
-    try {
-        cmd /c "config.cmd --unattended --url `"$RepoUrl`" --token `"$token`" --name `"$env:COMPUTERNAME-qa`" --replace 2>&1" |
-            ForEach-Object { Write-Host "  $_" }
-    } finally {
-        Pop-Location
-        $token = $null  # never persisted
-    }
-    if (-not (Test-Path (Join-Path $RunnerDir '.runner'))) { throw 'registration failed - see output above' }
-    Write-Host '[ok] runner registered (interactive mode: NO Windows service, so render tests get a real GPU session).' -ForegroundColor Green
 }
 
 # --- 4. folder ACL for the dedicated account only ----------------------------
